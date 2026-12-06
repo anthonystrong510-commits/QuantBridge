@@ -239,33 +239,72 @@ let activeDb: SqliteDatabaseLike | null = null;
 let openPromise: Promise<SqliteDatabaseLike> | null = null;
 let initDone = false;
 
+async function openSqliteAtPath(dbPath: string): Promise<SqliteDatabaseLike> {
+  const req = getRuntimeRequire();
+  let instance: SqliteDatabaseLike | null = null;
+  try {
+    const BetterSqlite3 = req('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
+    instance = new BetterSqlite3(dbPath);
+  } catch {
+    try {
+      instance = createBuiltinNodeSqliteAdapter(dbPath);
+    } catch {
+      instance = await createSqlJsInlineAdapter(dbPath);
+    }
+  }
+
+  try {
+    instance.pragma('journal_mode = WAL');
+    instance.pragma('synchronous = NORMAL');
+    instance.pragma('foreign_keys = ON');
+    instance.pragma('busy_timeout = 5000');
+  } catch {
+    // Continue gracefully if pragma is restricted
+  }
+  return instance;
+}
+
+function resetCorruptSqliteFiles(dbPath: string): void {
+  const stamp = Date.now();
+  for (const suffix of ['', '-wal', '-shm']) {
+    const target = `${dbPath}${suffix}`;
+    try {
+      if (fs.existsSync(target)) {
+        if (suffix === '') {
+          fs.renameSync(target, `${target}.corrupt-${stamp}`);
+        } else {
+          fs.unlinkSync(target);
+        }
+      }
+    } catch {
+      try {
+        if (fs.existsSync(target)) fs.unlinkSync(target);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
 async function ensureDbOpen(): Promise<SqliteDatabaseLike> {
   if (activeDb) return activeDb;
   if (!openPromise) {
     openPromise = (async () => {
       const dataDir = resolveDataDir();
       const dbPath = path.join(dataDir, 'quantbridge.sqlite');
-      const req = getRuntimeRequire();
-
-      let instance: SqliteDatabaseLike | null = null;
+      let instance: SqliteDatabaseLike;
       try {
-        const BetterSqlite3 = req('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
-        instance = new BetterSqlite3(dbPath);
-      } catch {
-        try {
-          instance = createBuiltinNodeSqliteAdapter(dbPath);
-        } catch {
-          instance = await createSqlJsInlineAdapter(dbPath);
+        instance = await openSqliteAtPath(dbPath);
+        instance.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('not a database')) {
+          console.warn('[QuantBridge DB] Detected corrupted SQLite database file; resetting cleanly.');
+          resetCorruptSqliteFiles(dbPath);
+          instance = await openSqliteAtPath(dbPath);
+        } else {
+          throw err;
         }
-      }
-
-      try {
-        instance.pragma('journal_mode = WAL');
-        instance.pragma('synchronous = NORMAL');
-        instance.pragma('foreign_keys = ON');
-        instance.pragma('busy_timeout = 5000');
-      } catch {
-        // Continue gracefully if pragma is restricted
       }
 
       activeDb = instance;
@@ -317,10 +356,7 @@ export function enqueueDb<T>(task: () => T): Promise<T> {
   return run;
 }
 
-export async function initDatabase(): Promise<void> {
-  const conn = await ensureDbOpen();
-  if (initDone) return;
-  conn.exec(`
+const SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT UNIQUE NOT NULL,
@@ -498,7 +534,28 @@ export async function initDatabase(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_trades_account_status ON trades(mt5_account_id, status);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_bots_enabled ON bot_configs(is_enabled, symbol);
-  `);
+  `;
+
+export async function initDatabase(): Promise<void> {
+  let conn = await ensureDbOpen();
+  if (initDone) return;
+  try {
+    conn.exec(SCHEMA_SQL);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('not a database')) {
+      console.warn('[QuantBridge DB] SQLite schema initialization hit corruption; rebuilding cleanly.');
+      const dataDir = resolveDataDir();
+      const dbPath = path.join(dataDir, 'quantbridge.sqlite');
+      resetCorruptSqliteFiles(dbPath);
+      activeDb = null;
+      openPromise = null;
+      conn = await ensureDbOpen();
+      conn.exec(SCHEMA_SQL);
+    } else {
+      throw err;
+    }
+  }
   initDone = true;
 
   const now = new Date().toISOString();
