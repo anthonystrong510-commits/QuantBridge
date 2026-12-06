@@ -11,7 +11,7 @@ import { mt5Engine } from './server/mt5Bridge';
 import { registerApiRoutes } from './server/routes';
 
 async function startServer() {
-  initDatabase();
+  await initDatabase();
 
   const app = express();
   app.set('trust proxy', true);

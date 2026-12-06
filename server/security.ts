@@ -35,10 +35,14 @@ export const SESSION_COOKIE_NAME = 'qb_session';
 
 function resolveFirebaseProjectId(): string | null {
   if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  const candidates = [
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'firebase-applet-config.json'),
-  ];
+  const candidates = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta.url) {
+      candidates.push(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'firebase-applet-config.json'));
+    }
+  } catch {
+    // ignore in CJS bundle
+  }
   for (const cfgPath of candidates) {
     if (fs.existsSync(cfgPath)) {
       try {
@@ -166,11 +170,20 @@ export function decryptSecret(payload: string | null): string | null {
   }
 }
 
-export function signSessionToken(userId: string, role: string): string {
+export interface SessionClaims {
+  email?: string;
+  name?: string;
+  sub?: 'active' | 'pending_payment' | 'expired';
+}
+
+export function signSessionToken(userId: string, role: string, claims?: SessionClaims): string {
   const payload = Buffer.from(
     JSON.stringify({
       uid: userId,
       role,
+      ...(claims?.email ? { email: claims.email } : {}),
+      ...(claims?.name ? { name: claims.name } : {}),
+      ...(claims?.sub ? { sub: claims.sub } : {}),
       exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
     })
   ).toString('base64url');
@@ -178,7 +191,9 @@ export function signSessionToken(userId: string, role: string): string {
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(token: string): { uid: string; role: string; exp: number } | null {
+export function verifySessionToken(
+  token: string
+): { uid: string; role: string; email?: string; name?: string; sub?: 'active' | 'pending_payment' | 'expired'; exp: number } | null {
   if (!token || !token.includes('.')) return null;
   const [payload, sig] = token.split('.');
   if (!payload || !sig) return null;
@@ -296,7 +311,23 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
     if (token) {
       const decoded = verifySessionToken(token);
       if (decoded) {
-        const user = loadUserById(decoded.uid);
+        let user = loadUserById(decoded.uid);
+        if (!user && process.env.VERCEL === '1' && decoded.email) {
+          const cleanEmail = decoded.email.toLowerCase();
+          const role = decoded.role === 'admin' ? 'admin' : 'trader';
+          const subStatus =
+            role === 'admin'
+              ? 'active'
+              : decoded.sub === 'active' || decoded.sub === 'expired'
+              ? decoded.sub
+              : 'pending_payment';
+          const displayName = decoded.name || cleanEmail.split('@')[0];
+          db.prepare(
+            `INSERT OR IGNORE INTO users (id, email, name, role, auth_provider, subscription_status, auto_renew, created_at)
+             VALUES (?, ?, ?, ?, 'password', ?, 1, ?)`
+          ).run(decoded.uid, cleanEmail, displayName, role, subStatus, new Date().toISOString());
+          user = loadUserById(decoded.uid);
+        }
         if (user) {
           if (user.is_suspended) {
             res.status(403).json({ error: 'Account suspended by administrator' });

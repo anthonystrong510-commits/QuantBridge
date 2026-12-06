@@ -30,13 +30,17 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   // ---------------- AUTH & BOOTSTRAP ----------------
 
   app.get('/api/auth/bootstrap-status', (_req, res) => {
-    const adminCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
-    const googleConfigured = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
-    res.json({
-      needsAdminSetup: adminCount === 0,
-      googleOAuthConfigured: googleConfigured,
-      callbackUrl: `${getAppBaseUrl()}/auth/google/callback`,
-    });
+    try {
+      const adminCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
+      const googleConfigured = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+      res.json({
+        needsAdminSetup: adminCount === 0,
+        googleOAuthConfigured: googleConfigured,
+        callbackUrl: `${getAppBaseUrl()}/auth/google/callback`,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect bootstrap status.' });
+    }
   });
 
   app.post('/api/auth/bootstrap-admin', async (req, res) => {
@@ -83,9 +87,13 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         logAudit(id, 'ADMIN_BOOTSTRAP', 'user', id, `Claimed primary admin (${cleanEmail})`);
       });
 
-      const token = signSessionToken(id, 'admin');
-      setSessionCookie(res, token);
       const user = loadUserById(id);
+      const token = signSessionToken(id, 'admin', {
+        email: cleanEmail,
+        name: name.trim(),
+        sub: 'active',
+      });
+      setSessionCookie(res, token);
       res.status(201).json({ token, user });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to initialize admin.' });
@@ -124,9 +132,13 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         logAudit(id, 'USER_REGISTER', 'user', id, `Registered trader account ${cleanEmail}`);
       });
 
-      const token = signSessionToken(id, 'trader');
-      setSessionCookie(res, token);
       const user = loadUserById(id);
+      const token = signSessionToken(id, 'trader', {
+        email: cleanEmail,
+        name: name.trim(),
+        sub: 'pending_payment',
+      });
+      setSessionCookie(res, token);
       res.status(201).json({ token, user });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
@@ -154,9 +166,13 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         return;
       }
 
-      const token = signSessionToken(row.id, row.role);
-      setSessionCookie(res, token);
       const user = loadUserById(row.id);
+      const token = signSessionToken(
+        row.id,
+        row.role,
+        user ? { email: user.email, name: user.name, sub: user.subscription_status } : undefined
+      );
+      setSessionCookie(res, token);
 
       await enqueueDb(() => {
         createNotification(row.id, 'security', 'New Sign-In Detected', 'Authenticated via email & password.');
@@ -179,7 +195,11 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         .prepare(`SELECT COUNT(*) as c FROM notifications WHERE user_id = ? AND is_read = 0`)
         .get(req.user!.id) as { c: number }
     ).c;
-    const token = signSessionToken(req.user!.id, req.user!.role);
+    const token = signSessionToken(req.user!.id, req.user!.role, {
+      email: req.user!.email,
+      name: req.user!.name,
+      sub: req.user!.subscription_status,
+    });
     res.json({ user: req.user, unreadNotifications: unread, token });
   });
 
@@ -193,7 +213,11 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
       }
 
       const user = await verifyFirebaseIdTokenAndResolveUser(idToken, true);
-      const token = signSessionToken(user.id, user.role);
+      const token = signSessionToken(user.id, user.role, {
+        email: user.email,
+        name: user.name,
+        sub: user.subscription_status,
+      });
       setSessionCookie(res, token);
       res.json({ token, user });
     } catch (err) {

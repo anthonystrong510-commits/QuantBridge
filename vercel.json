@@ -11,9 +11,9 @@
     }
   ],
   "functions": {
-    "api/index.ts": {
+    "api/index.cjs": {
       "maxDuration": 30,
-      "includeFiles": "{server/**,firebase-applet-config.json}"
+      "includeFiles": "firebase-applet-config.json"
     }
   },
   "rewrites": [

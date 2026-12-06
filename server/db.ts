@@ -4,7 +4,15 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 
-const nodeRequire = createRequire(import.meta.url);
+function getRuntimeRequire(): NodeRequire {
+  if (typeof require === 'function') {
+    return require;
+  }
+  if (typeof import.meta !== 'undefined' && import.meta.url) {
+    return createRequire(import.meta.url);
+  }
+  return createRequire(path.resolve(process.cwd(), 'package.json'));
+}
 
 export interface SqliteStatementLike {
   run: (...params: unknown[]) => unknown;
@@ -49,7 +57,8 @@ function normalizeRow(row: unknown): unknown {
 }
 
 function createBuiltinNodeSqliteAdapter(dbFilePath: string): SqliteDatabaseLike {
-  const { DatabaseSync } = nodeRequire('node:sqlite') as {
+  const req = getRuntimeRequire();
+  const { DatabaseSync } = req('node:sqlite') as {
     DatabaseSync: new (path: string) => {
       exec: (sql: string) => void;
       prepare: (sql: string) => {
@@ -110,34 +119,183 @@ function createBuiltinNodeSqliteAdapter(dbFilePath: string): SqliteDatabaseLike 
   };
 }
 
-function openResilientDatabase(): SqliteDatabaseLike {
-  const dataDir = resolveDataDir();
-  const dbPath = path.join(dataDir, 'quantbridge.sqlite');
-
-  // On Vercel serverless, prefer node:sqlite when native better-sqlite3 binary is unavailable
+async function createSqlJsInlineAdapter(dbFilePath: string): Promise<SqliteDatabaseLike> {
+  const initSqlJs = (typeof require === 'function'
+    ? require('sql.js/dist/sql-wasm-inline.js')
+    : getRuntimeRequire()('sql.js/dist/sql-wasm-inline.js')) as () => Promise<{
+    Database: new (data?: Uint8Array) => {
+      run: (sql: string, params?: unknown[]) => void;
+      exec: (sql: string) => unknown[];
+      prepare: (sql: string) => {
+        run: (params?: unknown[]) => void;
+        bind: (params?: unknown[]) => boolean;
+        step: () => boolean;
+        getAsObject: () => Record<string, unknown>;
+        free: () => void;
+      };
+      export: () => Uint8Array;
+    };
+  }>;
+  const SQL = await initSqlJs();
+  let initialBytes: Uint8Array | undefined;
   try {
-    const BetterSqlite3 = nodeRequire('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
-    return new BetterSqlite3(dbPath);
-  } catch {
-    try {
-      return createBuiltinNodeSqliteAdapter(dbPath);
-    } catch {
-      return createBuiltinNodeSqliteAdapter(':memory:');
+    if (fs.existsSync(dbFilePath)) {
+      initialBytes = new Uint8Array(fs.readFileSync(dbFilePath));
     }
+  } catch {
+    initialBytes = undefined;
   }
+  const raw = initialBytes ? new SQL.Database(initialBytes) : new SQL.Database();
+  let inTx = false;
+
+  const persist = () => {
+    if (inTx) return;
+    try {
+      const data = raw.export();
+      fs.writeFileSync(dbFilePath, Buffer.from(data));
+    } catch {
+      // Ignore disk write failure on read-only paths
+    }
+  };
+
+  return {
+    exec(sql: string) {
+      raw.exec(sql);
+      persist();
+    },
+    pragma(pragmaSql: string) {
+      try {
+        raw.exec(`PRAGMA ${pragmaSql}`);
+      } catch {
+        // ignore unsupported pragma
+      }
+      return undefined;
+    },
+    prepare(sql: string) {
+      return {
+        run(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          const stmt = raw.prepare(sql);
+          try {
+            stmt.run(clean);
+          } finally {
+            stmt.free();
+          }
+          persist();
+          return { changes: 1 };
+        },
+        get(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          const stmt = raw.prepare(sql);
+          try {
+            if (clean.length > 0) stmt.bind(clean);
+            if (!stmt.step()) return undefined;
+            return stmt.getAsObject();
+          } finally {
+            stmt.free();
+          }
+        },
+        all(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          const stmt = raw.prepare(sql);
+          try {
+            if (clean.length > 0) stmt.bind(clean);
+            const rows: unknown[] = [];
+            while (stmt.step()) {
+              rows.push(stmt.getAsObject());
+            }
+            return rows;
+          } finally {
+            stmt.free();
+          }
+        },
+      };
+    },
+    transaction<T extends (...args: never[]) => unknown>(fn: T): T {
+      return ((...args: Parameters<T>) => {
+        inTx = true;
+        raw.exec('BEGIN');
+        try {
+          const result = fn(...args);
+          raw.exec('COMMIT');
+          inTx = false;
+          persist();
+          return result;
+        } catch (err) {
+          inTx = false;
+          try {
+            raw.exec('ROLLBACK');
+          } catch {
+            // ignore rollback errors
+          }
+          throw err;
+        }
+      }) as T;
+    },
+  };
 }
 
-export const db: SqliteDatabaseLike = openResilientDatabase();
+let activeDb: SqliteDatabaseLike | null = null;
+let openPromise: Promise<SqliteDatabaseLike> | null = null;
+let initDone = false;
 
-// High-performance concurrency settings for low-latency trading feedback
-try {
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-} catch {
-  // Continue gracefully if pragma is restricted
+async function ensureDbOpen(): Promise<SqliteDatabaseLike> {
+  if (activeDb) return activeDb;
+  if (!openPromise) {
+    openPromise = (async () => {
+      const dataDir = resolveDataDir();
+      const dbPath = path.join(dataDir, 'quantbridge.sqlite');
+      const req = getRuntimeRequire();
+
+      let instance: SqliteDatabaseLike | null = null;
+      try {
+        const BetterSqlite3 = req('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
+        instance = new BetterSqlite3(dbPath);
+      } catch {
+        try {
+          instance = createBuiltinNodeSqliteAdapter(dbPath);
+        } catch {
+          instance = await createSqlJsInlineAdapter(dbPath);
+        }
+      }
+
+      try {
+        instance.pragma('journal_mode = WAL');
+        instance.pragma('synchronous = NORMAL');
+        instance.pragma('foreign_keys = ON');
+        instance.pragma('busy_timeout = 5000');
+      } catch {
+        // Continue gracefully if pragma is restricted
+      }
+
+      activeDb = instance;
+      return instance;
+    })();
+  }
+  return openPromise;
 }
+
+function getActiveDbSync(): SqliteDatabaseLike {
+  if (!activeDb) {
+    throw new Error('Database not yet initialized. Call await initDatabase() first.');
+  }
+  return activeDb;
+}
+
+export const db: SqliteDatabaseLike = {
+  exec(sql: string) {
+    return getActiveDbSync().exec(sql);
+  },
+  pragma(pragmaSql: string) {
+    return getActiveDbSync().pragma(pragmaSql);
+  },
+  prepare(sql: string) {
+    return getActiveDbSync().prepare(sql);
+  },
+  transaction<T extends (...args: never[]) => unknown>(fn: T): T {
+    return ((...args: Parameters<T>) => getActiveDbSync().transaction(fn)(...args)) as T;
+  },
+};
 
 // Non-blocking async queue wrapper so DB operations serialize safely and yield to the event loop
 let dbQueue: Promise<unknown> = Promise.resolve();
@@ -159,8 +317,10 @@ export function enqueueDb<T>(task: () => T): Promise<T> {
   return run;
 }
 
-export function initDatabase(): void {
-  db.exec(`
+export async function initDatabase(): Promise<void> {
+  const conn = await ensureDbOpen();
+  if (initDone) return;
+  conn.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT UNIQUE NOT NULL,
@@ -339,6 +499,7 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_bots_enabled ON bot_configs(is_enabled, symbol);
   `);
+  initDone = true;
 
   const now = new Date().toISOString();
 
