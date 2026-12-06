@@ -1,0 +1,1065 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  LayoutDashboard,
+  Server,
+  Bot,
+  LineChart,
+  Wallet,
+  Shield,
+  Search,
+  Bell,
+  LogOut,
+  ChevronLeft,
+  ChevronRight,
+  Menu,
+  X,
+  Plus,
+  CheckCheck,
+  ShieldCheck,
+  Lock,
+  ArrowUpRight,
+  ArrowDownRight,
+} from 'lucide-react';
+import { apiFetch, getAuthToken, setAuthToken } from './api';
+import { firebaseSignOut, syncMt5AccountToFirestore } from './firebase';
+import { AuthScreen } from './components/AuthScreen';
+import { CandlestickChart, SparklineChart } from './components/Charts';
+import { ConnectMt5Modal } from './components/ConnectMt5Modal';
+import { PaywallWalletView } from './components/PaywallWalletView';
+import { BacktestLabView } from './components/BacktestLabView';
+import { BotsAndMt5View } from './components/BotsAndMt5View';
+import { AdminConsoleView } from './components/AdminConsoleView';
+import type {
+  BotConfig,
+  Candle,
+  MarketTick,
+  Mt5Account,
+  NotificationItem,
+  StrategyInfo,
+  Trade,
+  UserProfile,
+} from './types';
+
+type NavTab = 'overview' | 'mt5' | 'bots' | 'backtest' | 'wallet' | 'admin';
+
+const AVATAR_TRADER = '/src/assets/images/avatar_trader_profile_1796569119086.jpg';
+const AVATAR_ADMIN = '/src/assets/images/avatar_admin_profile_1796569119972.jpg';
+
+const CARD_GRADIENTS = [
+  'bg-gradient-to-br from-[#172536] via-[#122629] to-[#111827]',
+  'bg-gradient-to-br from-[#1b2238] via-[#1a1f35] to-[#111827]',
+  'bg-gradient-to-br from-[#231d32] via-[#1c1a2e] to-[#111827]',
+  'bg-gradient-to-br from-[#1a2926] via-[#142026] to-[#111827]',
+];
+
+const BAR_COLORS = ['bg-amber-500', 'bg-sky-500', 'bg-emerald-500', 'bg-indigo-500'];
+
+export default function App() {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [booting, setBooting] = useState(true);
+
+  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  const [ticks, setTicks] = useState<MarketTick[]>([]);
+  const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState('BTCUSDT');
+  const [candles, setCandles] = useState<Candle[]>([]);
+
+  const [accounts, setAccounts] = useState<Mt5Account[]>([]);
+  const [trades, setTrades] = useState<Trade[]>([]);
+  const [bots, setBots] = useState<BotConfig[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [connectMt5Open, setConnectMt5Open] = useState(false);
+
+  // Quick Order / Bot Ticket State
+  const [ticketMode, setTicketMode] = useState<'manual' | 'bot'>('manual');
+  const [ticketAccountId, setTicketAccountId] = useState('');
+  const [ticketSide, setTicketSide] = useState<'BUY' | 'SELL'>('BUY');
+  const [ticketVolume, setTicketVolume] = useState('0.10');
+  const [ticketStrategy, setTicketStrategy] = useState('vcp_breakout');
+  const [ticketRisk, setTicketRisk] = useState('1.0');
+  const [ticketSl, setTicketSl] = useState('35');
+  const [ticketTp, setTicketTp] = useState('75');
+  const [ticketLoading, setTicketLoading] = useState(false);
+  const [ticketMsg, setTicketMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const fetchAllWorkspaceData = useCallback(async () => {
+    try {
+      const [mkt, accs, trds, bts, notifs] = await Promise.all([
+        apiFetch<{ ticks: MarketTick[]; strategies: StrategyInfo[] }>('/api/market/ticks'),
+        apiFetch<{ accounts: Mt5Account[] }>('/api/mt5/accounts'),
+        apiFetch<{ trades: Trade[] }>('/api/trades'),
+        apiFetch<{ bots: BotConfig[] }>('/api/bots'),
+        apiFetch<{ notifications: NotificationItem[] }>('/api/notifications'),
+      ]);
+      setTicks(mkt.ticks);
+      setStrategies(mkt.strategies);
+      setAccounts(accs.accounts);
+      setTrades(trds.trades);
+      setBots(bts.bots);
+      setNotifications(notifs.notifications);
+      if (accs.accounts.length > 0 && !ticketAccountId) {
+        setTicketAccountId(accs.accounts[0].id);
+      }
+    } catch {
+      // handled gracefully
+    }
+  }, [ticketAccountId]);
+
+  const fetchCandlesForSymbol = useCallback(async (sym: string) => {
+    try {
+      const res = await apiFetch<{ candles: Candle[] }>(`/api/market/candles/${encodeURIComponent(sym)}`);
+      setCandles(res.candles);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Check existing cookie session on initial load
+  useEffect(() => {
+    apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me')
+      .then((res) => {
+        if (res.token) setAuthToken(res.token);
+        setUser(res.user);
+      })
+      .catch(() => {
+        setUser(null);
+      })
+      .finally(() => setBooting(false));
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    void fetchAllWorkspaceData();
+    void fetchCandlesForSymbol(selectedSymbol);
+  }, [user, fetchAllWorkspaceData, fetchCandlesForSymbol, selectedSymbol]);
+
+  // Real-time WebSocket stream
+  useEffect(() => {
+    if (!user) return;
+    const token = getAuthToken();
+    if (!token) return;
+
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connectWs = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
+      wsRef.current = ws;
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data) as { event: string; payload: unknown };
+          if (msg.event === 'market_ticks') {
+            setTicks(msg.payload as MarketTick[]);
+          } else if (msg.event === 'portfolio_update') {
+            const p = msg.payload as { trades: Trade[]; accounts: Mt5Account[] };
+            setTrades(p.trades);
+            setAccounts(p.accounts);
+          } else if (msg.event === 'trade_executed' || msg.event === 'trade_closed') {
+            void fetchAllWorkspaceData();
+          } else if (msg.event === 'notification') {
+            const notif = msg.payload as NotificationItem;
+            setNotifications((prev) => [notif, ...prev.slice(0, 39)]);
+          } else if (msg.event === 'subscription_updated') {
+            void apiFetch<{ user: UserProfile }>('/api/auth/me').then((r) => setUser(r.user));
+          }
+        } catch {
+          // ignore invalid frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (!cancelled) {
+          reconnectTimer = setTimeout(connectWs, 4000);
+        }
+      };
+    };
+
+    connectWs();
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [user, fetchAllWorkspaceData]);
+
+  // Refresh selected symbol candles periodically
+  useEffect(() => {
+    if (!user) return;
+    const id = setInterval(() => void fetchCandlesForSymbol(selectedSymbol), 8000);
+    return () => clearInterval(id);
+  }, [user, selectedSymbol, fetchCandlesForSymbol]);
+
+  const handleLogout = async () => {
+    await Promise.all([
+      apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined),
+      firebaseSignOut(),
+    ]);
+    setAuthToken(null);
+    wsRef.current?.close();
+    setUser(null);
+  };
+
+  const handleMarkAllRead = async () => {
+    await apiFetch('/api/notifications/mark-read', { method: 'POST', body: JSON.stringify({}) });
+    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+  };
+
+  const handleTicketSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
+    if (!isSubscribed) {
+      setActiveTab('wallet');
+      return;
+    }
+    const targetAcc = accounts.find((a) => a.id === ticketAccountId) || accounts[0];
+    if (!targetAcc) {
+      setConnectMt5Open(true);
+      return;
+    }
+
+    setTicketLoading(true);
+    setTicketMsg(null);
+    try {
+      if (ticketMode === 'manual') {
+        await apiFetch('/api/trades/execute', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: targetAcc.id,
+            symbol: selectedSymbol,
+            side: ticketSide,
+            volume: Number(ticketVolume) || 0.1,
+            stopLossPips: Number(ticketSl) || 35,
+            takeProfitPips: Number(ticketTp) || 75,
+            strategyId: 'manual_web',
+          }),
+        });
+        setTicketMsg({ type: 'ok', text: `${ticketSide} ${ticketVolume} ${selectedSymbol} executed on MT5.` });
+      } else {
+        await apiFetch('/api/bots', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: targetAcc.id,
+            symbol: selectedSymbol,
+            isGlobal: false,
+            strategyId: ticketStrategy,
+            riskPercent: Number(ticketRisk) || 1.0,
+            stopLossPips: Number(ticketSl) || 35,
+            takeProfitPips: Number(ticketTp) || 75,
+          }),
+        });
+        setTicketMsg({ type: 'ok', text: `Automated bot activated on ${selectedSymbol}.` });
+      }
+      await fetchAllWorkspaceData();
+    } catch (err) {
+      setTicketMsg({ type: 'err', text: err instanceof Error ? err.message : 'Execution error.' });
+    } finally {
+      setTicketLoading(false);
+    }
+  };
+
+  const handleCloseTrade = async (tradeId: string) => {
+    await apiFetch(`/api/trades/${tradeId}/close`, { method: 'POST' });
+    await fetchAllWorkspaceData();
+  };
+
+  const handleToggleAdminDelegation = async (accId: string) => {
+    await apiFetch(`/api/mt5/${accId}/toggle-admin-access`, { method: 'POST' });
+    await fetchAllWorkspaceData();
+  };
+
+  const filteredTicks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return ticks;
+    return ticks.filter((t) => t.symbol.toLowerCase().includes(q) || t.name.toLowerCase().includes(q));
+  }, [ticks, searchQuery]);
+
+  const topFourTicks = useMemo(() => {
+    const preferred = ['BTCUSDT', 'ETHUSDT', 'EURUSD', 'XAUUSD'];
+    const list = preferred.map((s) => ticks.find((t) => t.symbol === s)).filter(Boolean) as MarketTick[];
+    return list.length > 0 ? list : filteredTicks.slice(0, 4);
+  }, [ticks, filteredTicks]);
+
+  const activeTick = useMemo(
+    () => ticks.find((t) => t.symbol === selectedSymbol) || ticks[0],
+    [ticks, selectedSymbol]
+  );
+
+  const totalEquity = useMemo(() => accounts.reduce((s, a) => s + a.equity, 0), [accounts]);
+  const totalBalance = useMemo(() => accounts.reduce((s, a) => s + a.balance, 0), [accounts]);
+  const totalFreeMargin = useMemo(() => accounts.reduce((s, a) => s + a.free_margin, 0), [accounts]);
+  const openTrades = useMemo(() => trades.filter((t) => t.status === 'OPEN'), [trades]);
+  const floatingPnl = useMemo(() => openTrades.reduce((s, t) => s + t.profit, 0), [openTrades]);
+  const unreadCount = useMemo(() => notifications.filter((n) => n.is_read === 0).length, [notifications]);
+
+  if (booting) {
+    return (
+      <div className="min-h-screen bg-[#0B0F17] text-slate-300 flex items-center justify-center text-sm">
+        Initializing QuantBridge MT5...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthScreen
+        onAuthenticated={(u, tok) => {
+          if (tok) setAuthToken(tok);
+          setUser(u);
+        }}
+      />
+    );
+  }
+
+  const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
+
+  const navItems: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'overview', label: 'Trading Terminal', icon: LayoutDashboard },
+    { id: 'mt5', label: 'MT5 Brokers', icon: Server },
+    { id: 'bots', label: 'Auto Bots', icon: Bot },
+    { id: 'backtest', label: 'Backtesting Lab', icon: LineChart },
+    { id: 'wallet', label: 'Wallet & Paywall', icon: Wallet },
+    ...(user.role === 'admin' ? [{ id: 'admin' as NavTab, label: 'Admin Console', icon: Shield }] : []),
+  ];
+
+  const renderSidebarLinks = (isMobile = false) => (
+    <nav className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto">
+      {navItems.map((item) => {
+        const Icon = item.icon;
+        const active = activeTab === item.id;
+        const expanded = isMobile || sidebarExpanded;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              setActiveTab(item.id);
+              if (isMobile) setMobileDrawerOpen(false);
+            }}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
+              active
+                ? 'bg-gradient-to-r from-emerald-500 to-emerald-600 text-white shadow-md shadow-emerald-950/50'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+            } ${!expanded ? 'justify-center px-0' : ''}`}
+            title={!expanded ? item.label : undefined}
+          >
+            <Icon className="w-4 h-4 shrink-0" />
+            {expanded && <span className="truncate">{item.label}</span>}
+          </button>
+        );
+      })}
+    </nav>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex">
+      {/* Desktop Scalable Sidebar */}
+      <aside
+        className={`hidden md:flex flex-col border-r border-slate-800/80 bg-[#0F1522] shrink-0 transition-all duration-200 ${
+          sidebarExpanded ? 'w-60' : 'w-[72px]'
+        }`}
+      >
+        <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-rose-500 to-emerald-500 flex items-center justify-center shrink-0">
+              <svg viewBox="0 0 24 24" className="w-4 h-4 text-white" fill="none" stroke="currentColor" strokeWidth="2.3">
+                <path d="M4 17l5-5 4 4 7-9" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M16 7h4v4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </div>
+            {sidebarExpanded && <span className="font-bold text-base tracking-tight text-white truncate">QuantBridge</span>}
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarExpanded((v) => !v)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+            title={sidebarExpanded ? 'Collapse sidebar' : 'Expand sidebar'}
+          >
+            {sidebarExpanded ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+          </button>
+        </div>
+
+        {renderSidebarLinks(false)}
+
+        <div className="p-3 border-t border-slate-800/80">
+          <button
+            type="button"
+            onClick={handleLogout}
+            className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-medium text-slate-400 hover:text-rose-300 hover:bg-rose-950/30 transition-colors cursor-pointer whitespace-nowrap ${
+              !sidebarExpanded ? 'justify-center px-0' : ''
+            }`}
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            {sidebarExpanded && <span>Sign Out</span>}
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile / Tablet Slide-Over Sidebar */}
+      {mobileDrawerOpen && (
+        <div className="fixed inset-0 z-50 md:hidden flex">
+          <div className="fixed inset-0 bg-black/70" onClick={() => setMobileDrawerOpen(false)} />
+          <aside className="relative z-10 w-64 bg-[#0F1522] border-r border-slate-800 flex flex-col h-full">
+            <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800">
+              <span className="font-bold text-base text-white">QuantBridge MT5</span>
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(false)}
+                className="p-2 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {renderSidebarLinks(true)}
+            <div className="p-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-medium text-slate-400 hover:text-rose-300"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="h-16 px-4 sm:px-6 border-b border-slate-800/80 bg-[#0F1522]/90 backdrop-blur-sm flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3 flex-1 max-w-md min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              className="md:hidden p-2 rounded-lg text-slate-300 hover:bg-slate-800 shrink-0"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search symbols (BTC, EURUSD, XAU)..."
+                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+            {!isSubscribed && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('wallet')}
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-medium hover:bg-amber-500/25 cursor-pointer whitespace-nowrap"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Activate Plan</span>
+              </button>
+            )}
+
+            {/* Notifications Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((v) => !v)}
+                className="relative p-2 rounded-lg bg-[#0B0F17] border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                aria-label="Notifications"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-[10px] font-bold text-slate-950 flex items-center justify-center font-mono">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-[#111827] border border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">Activity & Trade Alerts</span>
+                    <button
+                      type="button"
+                      onClick={handleMarkAllRead}
+                      className="text-[11px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" /> Mark read
+                    </button>
+                  </div>
+                  <div className="max-h-80 overflow-y-auto divide-y divide-slate-800/70">
+                    {notifications.length === 0 ? (
+                      <div className="p-4 text-xs text-slate-400 text-center">No notifications yet.</div>
+                    ) : (
+                      notifications.map((n) => (
+                        <div key={n.id} className={`p-3.5 space-y-1 ${n.is_read ? 'opacity-70' : 'bg-slate-800/25'}`}>
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-white">{n.title}</span>
+                            <span className="text-[10px] font-mono text-slate-500">
+                              {new Date(n.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400">{n.message}</p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* User Profile */}
+            <div className="flex items-center gap-2.5 pl-2 border-l border-slate-800">
+              <img
+                src={user.avatar_url || (user.role === 'admin' ? AVATAR_ADMIN : AVATAR_TRADER)}
+                alt={user.name}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full object-cover border border-slate-700 bg-slate-800"
+              />
+              <div className="hidden sm:block leading-tight">
+                <div className="text-xs font-semibold text-white truncate max-w-[130px]">{user.name}</div>
+                <div className="text-[11px] text-slate-400 capitalize">
+                  {user.role === 'admin' ? 'Platform Admin' : isSubscribed ? 'Active Trader' : 'Paywall Pending'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto space-y-6">
+          {activeTab === 'overview' && (
+            <>
+              {/* Top Balance & Allocation Strip (matching reference top card row) */}
+              <section className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 flex-1">
+                    <div>
+                      <div className="text-xs text-slate-400">Total MT5 Equity</div>
+                      <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-white mt-1">
+                        ${totalEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-400">Free Margin</div>
+                      <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-100 mt-1">
+                        ${totalFreeMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-400">Floating P&L ({openTrades.length} Open)</div>
+                      <div
+                        className={`text-2xl sm:text-3xl font-bold font-mono tabular-nums mt-1 ${
+                          floatingPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {floatingPnl >= 0 ? '+' : ''}$
+                        {floatingPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-xs text-slate-400 sm:text-right">
+                    <div>Balance ${totalBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
+                    <div className="text-emerald-400 font-medium mt-0.5">
+                      {bots.filter((b) => b.is_enabled === 1).length} Automated Bots Active
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4 Horizontal Colored Asset Bars */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 pt-2">
+                  {topFourTicks.map((t, idx) => {
+                    const symVol = openTrades
+                      .filter((tr) => tr.symbol === t.symbol)
+                      .reduce((s, tr) => s + tr.volume, 0);
+                    return (
+                      <button
+                        key={t.symbol}
+                        type="button"
+                        onClick={() => setSelectedSymbol(t.symbol)}
+                        className="text-left space-y-2 group cursor-pointer"
+                      >
+                        <div className="h-1 w-full bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full ${BAR_COLORS[idx % BAR_COLORS.length]} transition-all`}
+                            style={{ width: `${Math.min(100, Math.max(25, 45 + t.change24hPct * 8))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-300 group-hover:text-white">{t.symbol}</span>
+                          <span className="font-mono tabular-nums text-slate-400">
+                            {symVol > 0 ? `${symVol.toFixed(2)} lots` : t.assetClass}
+                          </span>
+                        </div>
+                        <div className="text-sm font-semibold font-mono tabular-nums text-white">
+                          ${t.price.toFixed(t.digits)}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Middle 2-Column Split: Execution Ticket (Left) + 4 Symbol Cards & Live Chart (Right) */}
+              <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                {/* Left Column: Execution & Strategy Ticket */}
+                <div className="lg:col-span-4 bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col justify-between space-y-4">
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-semibold text-white">Execution Ticket</h2>
+                      <div className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+                        <button
+                          type="button"
+                          onClick={() => setTicketMode('manual')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                            ticketMode === 'manual' ? 'bg-slate-800 text-white' : 'text-slate-400'
+                          }`}
+                        >
+                          Manual
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTicketMode('bot')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                            ticketMode === 'bot' ? 'bg-emerald-600 text-white' : 'text-slate-400'
+                          }`}
+                        >
+                          Auto Bot
+                        </button>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleTicketSubmit} className="space-y-3.5">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">MT5 Broker Account</label>
+                        <select
+                          value={ticketAccountId || accounts[0]?.id || ''}
+                          onChange={(e) => setTicketAccountId(e.target.value)}
+                          className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
+                        >
+                          {accounts.length === 0 ? (
+                            <option value="">Connect an MT5 account first</option>
+                          ) : (
+                            accounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.broker_name} #{a.login} (${a.equity.toLocaleString()})
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Symbol</label>
+                        <select
+                          value={selectedSymbol}
+                          onChange={(e) => setSelectedSymbol(e.target.value)}
+                          className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm font-medium text-white focus:outline-none focus:border-emerald-500"
+                        >
+                          {ticks.map((t) => (
+                            <option key={t.symbol} value={t.symbol}>
+                              {t.symbol} — {t.price.toFixed(t.digits)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {ticketMode === 'manual' ? (
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setTicketSide('BUY')}
+                            className={`py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                              ticketSide === 'BUY'
+                                ? 'bg-emerald-600 border-emerald-500 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                            <span>BUY {activeTick ? activeTick.ask.toFixed(activeTick.digits) : ''}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTicketSide('SELL')}
+                            className={`py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                              ticketSide === 'SELL'
+                                ? 'bg-rose-600 border-rose-500 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            <ArrowDownRight className="w-3.5 h-3.5" />
+                            <span>SELL {activeTick ? activeTick.bid.toFixed(activeTick.digits) : ''}</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">Algorithmic Strategy</label>
+                          <select
+                            value={ticketStrategy}
+                            onChange={(e) => setTicketStrategy(e.target.value)}
+                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+                          >
+                            {strategies.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            {ticketMode === 'manual' ? 'Lots' : 'Risk %'}
+                          </label>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={ticketMode === 'manual' ? ticketVolume : ticketRisk}
+                            onChange={(e) =>
+                              ticketMode === 'manual' ? setTicketVolume(e.target.value) : setTicketRisk(e.target.value)
+                            }
+                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">SL Pips</label>
+                          <input
+                            type="number"
+                            min="5"
+                            value={ticketSl}
+                            onChange={(e) => setTicketSl(e.target.value)}
+                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">TP Pips</label>
+                          <input
+                            type="number"
+                            min="10"
+                            value={ticketTp}
+                            onChange={(e) => setTicketTp(e.target.value)}
+                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs text-slate-400 pt-1">
+                        <span>Risk-Reward Discipline</span>
+                        <span className="font-mono text-emerald-400">
+                          1 : {(Number(ticketTp || 75) / Math.max(1, Number(ticketSl || 35))).toFixed(2)}
+                        </span>
+                      </div>
+
+                      {ticketMsg && (
+                        <div
+                          className={`p-2.5 rounded-lg text-xs border ${
+                            ticketMsg.type === 'ok'
+                              ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+                              : 'bg-rose-950/50 border-rose-800 text-rose-200'
+                          }`}
+                        >
+                          {ticketMsg.text}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={ticketLoading}
+                        className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-white text-sm font-semibold transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        {!isSubscribed
+                          ? 'Unlock Subscription to Trade'
+                          : accounts.length === 0
+                            ? 'Connect MT5 Account First'
+                            : ticketLoading
+                              ? 'Routing to MT5...'
+                              : ticketMode === 'manual'
+                                ? `Execute ${ticketSide} ${selectedSymbol}`
+                                : `Run Bot on ${selectedSymbol}`}
+                      </button>
+                    </form>
+                  </div>
+                </div>
+
+                {/* Right Column: 4 Live Market Sparkline Cards + Live Candlestick Chart */}
+                <div className="lg:col-span-8 flex flex-col gap-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                    {topFourTicks.map((t) => {
+                      const pos = t.change24hPct >= 0;
+                      const isSelected = selectedSymbol === t.symbol;
+                      const openVol = openTrades
+                        .filter((tr) => tr.symbol === t.symbol)
+                        .reduce((s, tr) => s + tr.volume, 0);
+                      const openPnl = openTrades
+                        .filter((tr) => tr.symbol === t.symbol)
+                        .reduce((s, tr) => s + tr.profit, 0);
+
+                      return (
+                        <button
+                          key={t.symbol}
+                          type="button"
+                          onClick={() => setSelectedSymbol(t.symbol)}
+                          className={`text-left bg-[#111827] rounded-2xl p-4 border transition-all cursor-pointer ${
+                            isSelected ? 'border-emerald-500/70' : 'border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-xs text-slate-400">
+                            <span className="font-semibold text-white">{t.symbol}</span>
+                            <span>{t.assetClass}</span>
+                          </div>
+                          <div className="text-lg font-bold font-mono tabular-nums text-white mt-1.5">
+                            ${t.price.toFixed(t.digits)}
+                          </div>
+                          <div className={`text-xs font-mono tabular-nums ${pos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {pos ? '+' : ''}
+                            {t.change24hPct}%
+                          </div>
+                          <div className="my-2">
+                            <SparklineChart data={t.sparkline} positive={pos} height={38} />
+                          </div>
+                          <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400">Open: {openVol.toFixed(2)}</span>
+                            <span
+                              className={`font-mono tabular-nums ${
+                                openPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {openPnl >= 0 ? '+' : ''}${openPnl.toFixed(2)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Real-Time Candlestick Chart */}
+                  <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <div>
+                        <h3 className="text-base font-semibold text-white">
+                          {activeTick ? `${activeTick.symbol} — ${activeTick.name}` : selectedSymbol}
+                        </h3>
+                        <p className="text-xs text-slate-400">
+                          {activeTick?.source || 'Real-Time Feed'} · Spread {activeTick?.spreadPips ?? 1.2} pips
+                        </p>
+                      </div>
+                      {activeTick && (
+                        <div className="text-right font-mono tabular-nums">
+                          <div className="text-sm font-bold text-white">${activeTick.price.toFixed(activeTick.digits)}</div>
+                          <div className="text-[11px] text-slate-400">
+                            Bid {activeTick.bid.toFixed(activeTick.digits)} / Ask {activeTick.ask.toFixed(activeTick.digits)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <CandlestickChart
+                      candles={candles}
+                      symbol={selectedSymbol}
+                      digits={activeTick?.digits ?? 2}
+                      bid={activeTick?.bid}
+                      ask={activeTick?.ask}
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Bottom Strip: Connected MT5 Accounts & Cards + "+ Connect MT5 Broker" Bar */}
+              <section className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-white">Connected MT5 Accounts & Wallet Access</h2>
+                    <p className="text-xs text-slate-400">
+                      Manage live broker bridges and grant or revoke Administrator wallet management permissions
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('mt5')}
+                    className="text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  >
+                    View all symbols →
+                  </button>
+                </div>
+
+                {accounts.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    {accounts.map((acc, idx) => {
+                      const delegated = acc.admin_managed_granted === 1;
+                      return (
+                        <div
+                          key={acc.id}
+                          className={`${CARD_GRADIENTS[idx % CARD_GRADIENTS.length]} border border-slate-700/70 rounded-2xl p-4 space-y-3`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-sm font-semibold text-white truncate">{acc.broker_name}</span>
+                            <span className="text-[11px] font-mono text-emerald-400 capitalize">{acc.connection_status}</span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-400">
+                            {acc.server} · #{acc.login}
+                          </div>
+                          <div className="text-lg font-bold font-mono tabular-nums text-white">
+                            ${acc.equity.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          </div>
+                          <div className="pt-2 border-t border-slate-700/60 flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400">1:{acc.leverage} · {acc.currency}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAdminDelegation(acc.id)}
+                              className={`flex items-center gap-1 font-medium cursor-pointer ${
+                                delegated ? 'text-emerald-400' : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>{delegated ? 'Admin Granted' : 'Grant Admin'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setConnectMt5Open(true)}
+                  className="w-full py-3 rounded-xl border border-dashed border-emerald-700/60 hover:border-emerald-500 bg-emerald-950/15 hover:bg-emerald-950/30 text-emerald-400 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Connect MT5 Broker Account</span>
+                </button>
+              </section>
+
+              {/* Real-Time Open Positions Table */}
+              <section className="bg-[#111827] border border-slate-800 rounded-2xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-white">Real-Time Open Trades</h3>
+                  <span className="text-xs font-mono text-slate-400">{openTrades.length} active</span>
+                </div>
+                {openTrades.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    No open positions. Execute a manual MT5 trade or enable an algorithmic bot above.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#0B0F17] text-slate-400 border-b border-slate-800">
+                        <tr>
+                          <th className="py-2.5 px-4 font-medium">Ticket</th>
+                          <th className="py-2.5 px-4 font-medium">Symbol</th>
+                          <th className="py-2.5 px-4 font-medium">Side</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Volume</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Open Price</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Mark Price</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Live P&L</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {openTrades.map((t) => (
+                          <tr key={t.id} className="hover:bg-slate-800/30">
+                            <td className="py-2.5 px-4 font-mono text-slate-400">#{t.ticket_id}</td>
+                            <td className="py-2.5 px-4 font-semibold text-white">{t.symbol}</td>
+                            <td className={`py-2.5 px-4 font-semibold ${t.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {t.side}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">{t.volume}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">{t.open_price}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-white">{t.current_price}</td>
+                            <td
+                              className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
+                                t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {t.profit >= 0 ? '+' : ''}${t.profit.toFixed(2)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleCloseTrade(t.id)}
+                                className="px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-600 border border-rose-800 text-rose-200 hover:text-white text-[11px] cursor-pointer"
+                              >
+                                Close
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {(activeTab === 'mt5' || activeTab === 'bots') && (
+            <BotsAndMt5View
+              mode={activeTab}
+              user={user}
+              accounts={accounts}
+              ticks={filteredTicks}
+              strategies={strategies}
+              bots={bots}
+              trades={trades}
+              onOpenConnectMt5={() => setConnectMt5Open(true)}
+              onRefreshAll={() => void fetchAllWorkspaceData()}
+              onSelectSymbolForTerminal={(sym) => {
+                setSelectedSymbol(sym);
+                setActiveTab('overview');
+              }}
+              onGoToPaywall={() => setActiveTab('wallet')}
+            />
+          )}
+
+          {activeTab === 'backtest' && (
+            <BacktestLabView
+              user={user}
+              ticks={ticks}
+              strategies={strategies}
+              onGoToPaywall={() => setActiveTab('wallet')}
+            />
+          )}
+
+          {activeTab === 'wallet' && (
+            <PaywallWalletView
+              user={user}
+              accounts={accounts}
+              onRefreshUser={() => {
+                void apiFetch<{ user: UserProfile }>('/api/auth/me').then((r) => setUser(r.user));
+              }}
+              onRefreshAccounts={() => void fetchAllWorkspaceData()}
+            />
+          )}
+
+          {activeTab === 'admin' && user.role === 'admin' && <AdminConsoleView />}
+        </main>
+      </div>
+
+      <ConnectMt5Modal
+        open={connectMt5Open}
+        onClose={() => setConnectMt5Open(false)}
+        onConnected={(acc) => {
+          void syncMt5AccountToFirestore(acc);
+          void fetchAllWorkspaceData();
+        }}
+      />
+    </div>
+  );
+}

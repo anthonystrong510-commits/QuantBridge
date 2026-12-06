@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Trader or administrator profile state without raw PII fields.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["trader", "admin"] },
+        "subscriptionStatus": { "type": "string", "enum": ["active", "pending_payment", "expired"] },
+        "autoRenew": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "subscriptionStatus", "autoRenew", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document containing user email address.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 180 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Trusted administrator membership marker document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 180 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "SubscriptionTier": {
+      "title": "SubscriptionTier",
+      "description": "Admin-configured subscription tier pricing and limits.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "timeframe": { "type": "string", "enum": ["monthly", "quarterly", "yearly"] },
+        "durationDays": { "type": "number" },
+        "priceUsd": { "type": "number" },
+        "maxBots": { "type": "number" },
+        "maxMt5Accounts": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "timeframe", "durationDays", "priceUsd", "maxBots", "maxMt5Accounts", "isActive", "updatedAt"]
+    },
+    "CryptoWallet": {
+      "title": "CryptoWallet",
+      "description": "Admin-configured USDT or BTC deposit address and network.",
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string", "enum": ["USDT", "BTC"] },
+        "network": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "address": { "type": "string", "minLength": 12, "maxLength": 160 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["asset", "network", "address", "label", "isActive", "updatedAt"]
+    },
+    "Mt5Account": {
+      "title": "Mt5Account",
+      "description": "Synced MT5 broker metadata with owner-controlled admin delegation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "brokerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "server": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "login": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "bridgeMode": { "type": "string", "enum": ["metaapi", "mt5_bridge"] },
+        "balance": { "type": "number" },
+        "equity": { "type": "number" },
+        "connectionStatus": { "type": "string", "enum": ["connected", "disconnected", "error"] },
+        "adminManagedGranted": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "brokerName", "server", "login", "bridgeMode", "balance", "equity", "connectionStatus", "adminManagedGranted", "updatedAt"]
+    },
+    "BotConfig": {
+      "title": "BotConfig",
+      "description": "Automated trading bot configuration linked to an MT5 account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mt5AccountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "isEnabled": { "type": "boolean" },
+        "isGlobal": { "type": "boolean" },
+        "riskPercent": { "type": "number" },
+        "timeframe": { "type": "string", "minLength": 2, "maxLength": 10 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "mt5AccountId", "symbol", "strategyId", "isEnabled", "isGlobal", "riskPercent", "timeframe", "updatedAt"]
+    },
+    "CryptoPayment": {
+      "title": "CryptoPayment",
+      "description": "Buyer-submitted USDT or BTC subscription transaction awaiting admin review.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tierId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "asset": { "type": "string", "enum": ["USDT", "BTC"] },
+        "network": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "amountUsd": { "type": "number" },
+        "amountCrypto": { "type": "number" },
+        "txHash": { "type": "string", "minLength": 10, "maxLength": 180 },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "tierId", "asset", "network", "amountUsd", "amountCrypto", "txHash", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User role and subscription status documents isolated per user."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner/Admin isolated PII subcollection containing user email."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Trusted admin registry."
+    },
+    "/subscriptionTiers/{tierId}": {
+      "schema": { "$ref": "#/entities/SubscriptionTier" },
+      "description": "Admin-managed subscription tiers."
+    },
+    "/cryptoWallets/{walletId}": {
+      "schema": { "$ref": "#/entities/CryptoWallet" },
+      "description": "Admin-managed USDT and BTC receiving addresses."
+    },
+    "/mt5Accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/Mt5Account" },
+      "description": "MT5 broker account metadata with explicit admin delegation toggle."
+    },
+    "/botConfigs/{botId}": {
+      "schema": { "$ref": "#/entities/BotConfig" },
+      "description": "Automated strategy bot configurations bound to MT5 accounts."
+    },
+    "/cryptoPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/CryptoPayment" },
+      "description": "Crypto subscription payment submissions."
+    }
+  }
+}

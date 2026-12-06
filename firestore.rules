@@ -1,0 +1,286 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'muokltd@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'subscriptionStatus', 'autoRenew', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'subscriptionStatus', 'autoRenew', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role in ['trader', 'admin']
+        && data.subscriptionStatus in ['active', 'pending_payment', 'expired']
+        && data.autoRenew is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidSubscriptionTier(data) {
+      return data.keys().hasAll(['name', 'timeframe', 'durationDays', 'priceUsd', 'maxBots', 'maxMt5Accounts', 'isActive', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'timeframe', 'durationDays', 'priceUsd', 'maxBots', 'maxMt5Accounts', 'isActive', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.timeframe in ['monthly', 'quarterly', 'yearly']
+        && data.durationDays is number && data.durationDays >= 1 && data.durationDays <= 3650
+        && data.priceUsd is number && data.priceUsd >= 0 && data.priceUsd <= 100000
+        && data.maxBots is number && data.maxBots >= 1 && data.maxBots <= 500
+        && data.maxMt5Accounts is number && data.maxMt5Accounts >= 1 && data.maxMt5Accounts <= 200
+        && data.isActive is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCryptoWallet(data) {
+      return data.keys().hasAll(['asset', 'network', 'address', 'label', 'isActive', 'updatedAt'])
+        && data.keys().hasOnly(['asset', 'network', 'address', 'label', 'isActive', 'updatedAt'])
+        && data.asset in ['USDT', 'BTC']
+        && data.network is string && data.network.size() >= 2 && data.network.size() <= 80
+        && data.address is string && data.address.size() >= 12 && data.address.size() <= 160
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 100
+        && data.isActive is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMt5Account(data) {
+      return data.keys().hasAll(['userId', 'brokerName', 'server', 'login', 'bridgeMode', 'balance', 'equity', 'connectionStatus', 'adminManagedGranted', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'brokerName', 'server', 'login', 'bridgeMode', 'balance', 'equity', 'connectionStatus', 'adminManagedGranted', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.brokerName is string && data.brokerName.size() >= 1 && data.brokerName.size() <= 100
+        && data.server is string && data.server.size() >= 1 && data.server.size() <= 120
+        && data.login is string && data.login.size() >= 1 && data.login.size() <= 64
+        && data.bridgeMode in ['metaapi', 'mt5_bridge']
+        && data.balance is number && data.balance >= 0
+        && data.equity is number && data.equity >= 0
+        && data.connectionStatus in ['connected', 'disconnected', 'error']
+        && data.adminManagedGranted is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBotConfig(data) {
+      return data.keys().hasAll(['userId', 'mt5AccountId', 'symbol', 'strategyId', 'isEnabled', 'isGlobal', 'riskPercent', 'timeframe', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'mt5AccountId', 'symbol', 'strategyId', 'isEnabled', 'isGlobal', 'riskPercent', 'timeframe', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.mt5AccountId)
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 24
+        && data.strategyId is string && data.strategyId.size() >= 1 && data.strategyId.size() <= 64
+        && data.isEnabled is bool
+        && data.isGlobal is bool
+        && data.riskPercent is number && data.riskPercent > 0 && data.riskPercent <= 10
+        && data.timeframe is string && data.timeframe.size() >= 2 && data.timeframe.size() <= 10
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCryptoPayment(data) {
+      return data.keys().hasAll(['userId', 'tierId', 'asset', 'network', 'amountUsd', 'amountCrypto', 'txHash', 'status', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'tierId', 'asset', 'network', 'amountUsd', 'amountCrypto', 'txHash', 'status', 'createdAt'])
+        && isValidId(data.userId)
+        && isValidId(data.tierId)
+        && data.asset in ['USDT', 'BTC']
+        && data.network is string && data.network.size() >= 2 && data.network.size() <= 80
+        && data.amountUsd is number && data.amountUsd > 0
+        && data.amountCrypto is number && data.amountCrypto > 0
+        && data.txHash is string && data.txHash.size() >= 10 && data.txHash.size() <= 180
+        && data.status in ['pending', 'confirmed', 'rejected']
+        && data.createdAt is timestamp;
+    }
+
+    // Users Collection (Non-PII profile + Isolated PII subcollection)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'trader'
+        && incoming().subscriptionStatus == 'pending_payment'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'autoRenew', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(docId)
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(docId)
+          && (isOwner(userId) || isAdmin())
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // Admins Registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminGrant(incoming())
+        && incoming().grantedAt == request.time;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Admin-Configured Subscription Tiers (Read-only for signed-in buyers, Admin-writable)
+    match /subscriptionTiers/{tierId} {
+      allow get: if isValidId(tierId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update: if isValidId(tierId)
+        && isAdmin()
+        && isValidSubscriptionTier(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(tierId) && isAdmin();
+    }
+
+    // Admin-Configured USDT / BTC Paywall Wallets
+    match /cryptoWallets/{walletId} {
+      allow get: if isValidId(walletId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update: if isValidId(walletId)
+        && isAdmin()
+        && isValidCryptoWallet(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(walletId) && isAdmin();
+    }
+
+    // MT5 Accounts (Owner full access; Admin ONLY when user explicitly set adminManagedGranted == true)
+    match /mt5Accounts/{accountId} {
+      allow get: if isValidId(accountId) && isSignedIn() && (
+        existing().userId == request.auth.uid ||
+        (isAdmin() && existing().adminManagedGranted == true)
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid ||
+        (isAdmin() && existing().adminManagedGranted == true)
+      );
+      allow create: if isValidId(accountId)
+        && isSignedIn()
+        && isValidMt5Account(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId)
+        && isSignedIn()
+        && isValidMt5Account(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && (
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['brokerName', 'server', 'balance', 'equity', 'connectionStatus', 'adminManagedGranted', 'updatedAt'])) ||
+          (isAdmin() && existing().adminManagedGranted == true && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'equity', 'connectionStatus', 'updatedAt']))
+        );
+      allow delete: if isValidId(accountId) && isSignedIn() && existing().userId == request.auth.uid;
+    }
+
+    // Algorithmic Bots (Master Gate validates parent MT5 account ownership)
+    match /botConfigs/{botId} {
+      allow get: if isValidId(botId) && isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow create: if isValidId(botId)
+        && isSignedIn()
+        && isValidBotConfig(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/mt5Accounts/$(incoming().mt5AccountId))
+        && get(/databases/$(database)/documents/mt5Accounts/$(incoming().mt5AccountId)).data.userId == request.auth.uid;
+      allow update: if isValidId(botId)
+        && isSignedIn()
+        && isValidBotConfig(incoming())
+        && incoming().userId == existing().userId
+        && incoming().mt5AccountId == existing().mt5AccountId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isEnabled', 'riskPercent', 'timeframe', 'updatedAt']))
+        );
+      allow delete: if isValidId(botId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // Crypto Payments (Terminal state locked once confirmed or rejected unless Admin)
+    match /cryptoPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(paymentId)
+        && isSignedIn()
+        && isValidCryptoPayment(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/subscriptionTiers/$(incoming().tierId));
+      allow update: if isValidId(paymentId)
+        && isSignedIn()
+        && isValidCryptoPayment(incoming())
+        && incoming().userId == existing().userId
+        && incoming().tierId == existing().tierId
+        && incoming().createdAt == existing().createdAt
+        && (existing().status == 'pending' || isAdmin())
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+  }
+}

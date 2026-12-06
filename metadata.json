@@ -1,0 +1,6 @@
+{
+  "name": "QuantBridge MT5",
+  "description": "Automated algorithmic trading platform with real-time MT5 broker integration, multi-strategy execution, historical backtesting, crypto subscription paywall, and role-based wallet management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
