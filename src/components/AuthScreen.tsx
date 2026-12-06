@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Lock, Mail, User, ShieldCheck, ArrowRight, AlertCircle } from 'lucide-react';
-import { apiFetch, setAuthToken } from '../api';
-import { signInWithFirebaseGoogle, syncFirebaseUserDocs } from '../firebase';
+import { ApiError, apiFetch, isNotFoundApiError, setAuthToken } from '../api';
+import {
+  buildUserProfileFromFirebase,
+  consumeFirebaseRedirectResult,
+  registerWithFirebaseEmail,
+  signInWithFirebaseEmail,
+  signInWithFirebaseGoogle,
+  syncFirebaseUserDocs,
+} from '../firebase';
 import type { UserProfile } from '../types';
 
 interface AuthScreenProps {
@@ -11,9 +18,6 @@ interface AuthScreenProps {
 export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [mode, setMode] = useState<'login' | 'register' | 'admin_setup'>('login');
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
-  const [googleConfigured, setGoogleConfigured] = useState(false);
-  const [callbackUrl, setCallbackUrl] = useState('');
-  const [showGoogleHint, setShowGoogleHint] = useState(false);
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -23,22 +27,57 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch<{ needsAdminSetup: boolean; googleOAuthConfigured: boolean; callbackUrl: string }>('/api/auth/bootstrap-status')
+    apiFetch<{ needsAdminSetup: boolean }>('/api/auth/bootstrap-status')
       .then((res) => {
         setNeedsAdminSetup(res.needsAdminSetup);
-        setGoogleConfigured(res.googleOAuthConfigured);
-        setCallbackUrl(res.callbackUrl);
         if (res.needsAdminSetup) {
           setMode('admin_setup');
         }
       })
       .catch(() => undefined);
-  }, []);
+
+    // Complete redirect-based Google sign-in if returning from COOP/popup fallback
+    void consumeFirebaseRedirectResult().then(async (redirected) => {
+      if (!redirected) return;
+      setLoading(true);
+      try {
+        void syncFirebaseUserDocs(redirected.user);
+        try {
+          const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/firebase-google', {
+            method: 'POST',
+            body: JSON.stringify({ idToken: redirected.idToken }),
+          });
+          setAuthToken(res.token);
+          onAuthenticated(res.user, res.token);
+        } catch (err) {
+          if (isNotFoundApiError(err) || (err instanceof ApiError && err.status === 503)) {
+            const fbProfile = await buildUserProfileFromFirebase(redirected.user);
+            onAuthenticated(fbProfile);
+            return;
+          }
+          throw err;
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      } finally {
+        setLoading(false);
+      }
+    });
+  }, [onAuthenticated]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      try {
+        const host = new URL(event.origin).hostname.toLowerCase();
+        if (
+          !host.endsWith('.run.app') &&
+          !host.endsWith('.vercel.app') &&
+          host !== 'localhost' &&
+          host !== '127.0.0.1'
+        ) {
+          return;
+        }
+      } catch {
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data?.token) {
@@ -73,12 +112,25 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             ? { name, email, password }
             : { email, password };
 
-      const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify(body),
-      });
-      setAuthToken(res.token);
-      onAuthenticated(res.user, res.token);
+      try {
+        const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        setAuthToken(res.token);
+        onAuthenticated(res.user, res.token);
+      } catch (err) {
+        if (!isNotFoundApiError(err)) {
+          throw err;
+        }
+        // Fallback for static Vercel hosts without Express /api runtime
+        const fbCred =
+          mode === 'register' || mode === 'admin_setup'
+            ? await registerWithFirebaseEmail(name, email, password)
+            : await signInWithFirebaseEmail(email, password);
+        const fbProfile = await buildUserProfileFromFirebase(fbCred.user);
+        onAuthenticated(fbProfile);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
@@ -90,14 +142,26 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     setError(null);
     setLoading(true);
     try {
-      const { user: fbUser, idToken } = await signInWithFirebaseGoogle();
-      void syncFirebaseUserDocs(fbUser);
-      const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/firebase-google', {
-        method: 'POST',
-        body: JSON.stringify({ idToken }),
-      });
-      setAuthToken(res.token);
-      onAuthenticated(res.user, res.token);
+      const result = await signInWithFirebaseGoogle();
+      if (result.redirected) {
+        return;
+      }
+      void syncFirebaseUserDocs(result.user);
+      try {
+        const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/firebase-google', {
+          method: 'POST',
+          body: JSON.stringify({ idToken: result.idToken }),
+        });
+        setAuthToken(res.token);
+        onAuthenticated(res.user, res.token);
+      } catch (err) {
+        if (isNotFoundApiError(err) || (err instanceof ApiError && err.status === 503)) {
+          const fbProfile = await buildUserProfileFromFirebase(result.user);
+          onAuthenticated(fbProfile);
+          return;
+        }
+        throw err;
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Firebase Google sign-in failed.');
     } finally {
@@ -290,21 +354,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             />
           </svg>
           <span>Sign in with Google</span>
-          {!googleConfigured && <span className="text-xs text-slate-500">(Setup)</span>}
         </button>
-
-        {showGoogleHint && (
-          <div className="mt-4 p-3 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-300 space-y-1.5">
-            <div className="font-medium text-white">Google OAuth Configuration</div>
-            <p className="text-slate-400">
-              Add <span className="font-mono text-slate-200">GOOGLE_CLIENT_ID</span> and{' '}
-              <span className="font-mono text-slate-200">GOOGLE_CLIENT_SECRET</span> in AI Studio Secrets with Authorized Redirect URI:
-            </p>
-            <div className="font-mono text-[11px] bg-[#0B0F17] p-2 rounded border border-slate-800 break-all text-emerald-400">
-              {callbackUrl}
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

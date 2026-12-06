@@ -1,5 +1,18 @@
-import React, { useState } from 'react';
-import { Bot, Power, Trash2, Plus, Link2, Unlink, TrendingUp, AlertCircle } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  Bot,
+  Power,
+  Trash2,
+  Plus,
+  Link2,
+  Unlink,
+  TrendingUp,
+  AlertCircle,
+  RefreshCw,
+  Play,
+  Square,
+  Cpu,
+} from 'lucide-react';
 import { apiFetch } from '../api';
 import { SparklineChart } from './Charts';
 import type { BotConfig, MarketTick, Mt5Account, StrategyInfo, Trade, UserProfile } from '../types';
@@ -18,6 +31,16 @@ interface BotsAndMt5ViewProps {
   onGoToPaywall: () => void;
 }
 
+function parseAccountSymbols(acc?: Mt5Account): string[] {
+  if (!acc?.symbols_json) return [];
+  try {
+    const parsed = JSON.parse(acc.symbols_json) as unknown;
+    return Array.isArray(parsed) ? parsed.map((s) => String(s)) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function BotsAndMt5View({
   mode,
   user,
@@ -33,7 +56,12 @@ export function BotsAndMt5View({
 }: BotsAndMt5ViewProps) {
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accounts[0]?.id || '');
   const [botSymbol, setBotSymbol] = useState('BTCUSDT');
-  const [isGlobal, setIsGlobal] = useState(false);
+  const [isGlobal, setIsGlobal] = useState(true);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [togglingAi, setTogglingAi] = useState(false);
+
+  // Optional advanced custom bot override
+  const [showCustomForm, setShowCustomForm] = useState(false);
   const [strategyId, setStrategyId] = useState('vcp_breakout');
   const [riskPercent, setRiskPercent] = useState('1.0');
   const [stopLossPips, setStopLossPips] = useState('35');
@@ -44,12 +72,69 @@ export function BotsAndMt5View({
   const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
   const activeAccount = accounts.find((a) => a.id === selectedAccountId) || accounts[0];
 
+  const brokerSymbols = useMemo(() => {
+    const synced = parseAccountSymbols(activeAccount);
+    if (synced.length === 0) return ticks;
+    const set = new Set(synced);
+    const matched = ticks.filter((t) => set.has(t.symbol));
+    return matched.length > 0 ? matched : ticks;
+  }, [activeAccount, ticks]);
+
+  const activeAutoAiBot = useMemo(() => {
+    if (!activeAccount) return undefined;
+    const targetSym = isGlobal ? '*' : botSymbol;
+    return bots.find(
+      (b) => b.mt5_account_id === activeAccount.id && b.strategy_id === 'auto_ai' && b.symbol === targetSym
+    );
+  }, [activeAccount, bots, isGlobal, botSymbol]);
+
   const handleToggleMt5Connection = async (id: string) => {
     await apiFetch(`/api/mt5/${id}/toggle-connection`, { method: 'POST' });
     onRefreshAll();
   };
 
-  const handleDeployBot = async (e: React.FormEvent) => {
+  const handleSyncBrokerSymbols = async (id: string) => {
+    setSyncingId(id);
+    setError(null);
+    try {
+      await apiFetch(`/api/mt5/${id}/sync-symbols`, { method: 'POST' });
+      onRefreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sync broker symbols.');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleToggleAutoAi = async (targetSym?: string, globalOverride?: boolean) => {
+    if (!isSubscribed) {
+      onGoToPaywall();
+      return;
+    }
+    if (!activeAccount) {
+      onOpenConnectMt5();
+      return;
+    }
+    setTogglingAi(true);
+    setError(null);
+    try {
+      await apiFetch('/api/bots/auto-toggle', {
+        method: 'POST',
+        body: JSON.stringify({
+          mt5AccountId: activeAccount.id,
+          symbol: targetSym || botSymbol,
+          isGlobal: globalOverride !== undefined ? globalOverride : isGlobal,
+        }),
+      });
+      onRefreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to toggle Autonomous AI.');
+    } finally {
+      setTogglingAi(false);
+    }
+  };
+
+  const handleDeployCustomBot = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSubscribed) {
       onGoToPaywall();
@@ -76,34 +161,10 @@ export function BotsAndMt5View({
       });
       onRefreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to deploy bot.');
+      setError(err instanceof Error ? err.message : 'Failed to deploy custom bot.');
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const handleQuickRunSymbolBot = async (sym: string) => {
-    if (!isSubscribed) {
-      onGoToPaywall();
-      return;
-    }
-    if (!activeAccount) {
-      onOpenConnectMt5();
-      return;
-    }
-    await apiFetch('/api/bots', {
-      method: 'POST',
-      body: JSON.stringify({
-        mt5AccountId: activeAccount.id,
-        symbol: sym,
-        isGlobal: false,
-        strategyId,
-        riskPercent: 1.0,
-        stopLossPips: 35,
-        takeProfitPips: 75,
-      }),
-    });
-    onRefreshAll();
   };
 
   const handleToggleBot = async (botId: string) => {
@@ -132,7 +193,7 @@ export function BotsAndMt5View({
           <div>
             <h2 className="text-lg font-semibold text-white">Connected MT5 Brokers & Real-Time Symbol Feed</h2>
             <p className="text-xs text-slate-400">
-              Monitor live MT5 terminal connectivity, open broker symbols, and run automated execution on any asset.
+              Link your MT5 account, sync real broker symbols, and run autonomous AI or direct execution on any instrument.
             </p>
           </div>
           <button
@@ -144,6 +205,13 @@ export function BotsAndMt5View({
             <span>Connect MT5 Broker</span>
           </button>
         </div>
+
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-xs text-rose-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
 
         {/* Connected Broker Accounts */}
         {accounts.length === 0 ? (
@@ -161,19 +229,20 @@ export function BotsAndMt5View({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {accounts.map((acc) => {
               const connected = acc.connection_status === 'connected';
+              const syncedCount = parseAccountSymbols(acc).length;
               return (
                 <div key={acc.id} className="bg-[#111827] border border-slate-800 rounded-2xl p-5 space-y-4">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="text-base font-semibold text-white">{acc.broker_name}</div>
                       <div className="text-xs text-slate-400 font-mono">
-                        {acc.server} · #{acc.login}
+                        {acc.server} · #{acc.login} · 1:{acc.leverage}
                       </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => handleToggleMt5Connection(acc.id)}
-                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border cursor-pointer ${
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border cursor-pointer shrink-0 ${
                         connected
                           ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-300'
                           : 'bg-rose-950/40 border-rose-700/60 text-rose-300'
@@ -204,6 +273,19 @@ export function BotsAndMt5View({
                       </div>
                     </div>
                   </div>
+
+                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-400 font-mono">{syncedCount} synced symbols</span>
+                    <button
+                      type="button"
+                      disabled={syncingId === acc.id}
+                      onClick={() => handleSyncBrokerSymbols(acc.id)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0B0F17] border border-slate-700 hover:border-emerald-500 text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingId === acc.id ? 'animate-spin' : ''}`} />
+                      <span>{syncingId === acc.id ? 'Syncing...' : 'Sync Symbols'}</span>
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -215,9 +297,11 @@ export function BotsAndMt5View({
           <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-base font-semibold text-white">Available Broker Symbols (Real-Time Stream)</h3>
-              <p className="text-xs text-slate-400">Click any symbol to open chart or launch an automated trading bot</p>
+              <p className="text-xs text-slate-400">
+                Click any symbol to open chart & manual Buy/Sell ticket, or Run / Stop Autonomous AI on that symbol
+              </p>
             </div>
-            <span className="text-xs font-mono text-slate-400">{ticks.length} active instruments</span>
+            <span className="text-xs font-mono text-slate-400">{brokerSymbols.length} live instruments</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -229,12 +313,18 @@ export function BotsAndMt5View({
                   <th className="py-3 px-4 font-medium text-right">Ask</th>
                   <th className="py-3 px-4 font-medium text-right">24h Change</th>
                   <th className="py-3 px-4 font-medium w-28">Trend</th>
-                  <th className="py-3 px-4 font-medium text-right">Automation</th>
+                  <th className="py-3 px-4 font-medium text-right">Auto AI</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {ticks.map((t) => {
-                  const hasBot = bots.some((b) => (b.symbol === t.symbol || b.is_global === 1) && b.is_enabled === 1);
+                {brokerSymbols.map((t) => {
+                  const hasAutoAi = bots.some(
+                    (b) =>
+                      b.is_enabled === 1 &&
+                      b.strategy_id === 'auto_ai' &&
+                      (b.symbol === t.symbol || b.is_global === 1) &&
+                      (!activeAccount || b.mt5_account_id === activeAccount.id)
+                  );
                   return (
                     <tr key={t.symbol} className="hover:bg-slate-800/30">
                       <td className="py-3 px-4">
@@ -268,14 +358,16 @@ export function BotsAndMt5View({
                       <td className="py-3 px-4 text-right">
                         <button
                           type="button"
-                          onClick={() => handleQuickRunSymbolBot(t.symbol)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer ${
-                            hasBot
-                              ? 'bg-emerald-950/60 border border-emerald-700 text-emerald-300'
-                              : 'bg-slate-800 hover:bg-emerald-600 text-white'
+                          disabled={togglingAi}
+                          onClick={() => handleToggleAutoAi(t.symbol, false)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 border ${
+                            hasAutoAi
+                              ? 'bg-rose-950/60 border-rose-700 text-rose-200 hover:bg-rose-600 hover:text-white'
+                              : 'bg-slate-800 border-slate-700 hover:bg-emerald-600 hover:border-emerald-500 text-white'
                           }`}
                         >
-                          {hasBot ? 'Bot Active' : 'Run Bot'}
+                          {hasAutoAi ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                          <span>{hasAutoAi ? 'Stop AI' : 'Run AI'}</span>
                         </button>
                       </td>
                     </tr>
@@ -296,7 +388,7 @@ export function BotsAndMt5View({
           </div>
           {trades.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400">
-              No trades executed yet. Use the execution ticket or deploy an algorithmic bot.
+              No trades executed yet. Use the Buy/Sell terminal or start Autonomous AI trading.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -362,150 +454,220 @@ export function BotsAndMt5View({
   }
 
   // mode === 'bots'
+  const autoAiRunning = activeAutoAiBot?.is_enabled === 1;
+
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Deploy Bot Card */}
-        <form
-          onSubmit={handleDeployBot}
-          className="lg:col-span-5 bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4 self-start"
-        >
-          <div>
-            <h2 className="text-base font-semibold text-white">Deploy Algorithmic Trading Bot</h2>
-            <p className="text-xs text-slate-400">
-              Powered by claude-trading-skills (VCP, CANSLIM, Discipline Gate) & Freqtrade / Jesse / HFTBacktest pipelines.
-            </p>
-          </div>
-
-          {error && (
-            <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800 text-xs text-rose-200 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
+        {/* Primary Panel: Autonomous AI (Run / Stop) */}
+        <div className="lg:col-span-5 space-y-4 self-start">
+          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-emerald-400" />
+                  <span>Autonomous AI Engine</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  One-click Run / Stop. AI independently selects the highest-conviction algorithm, optimal lot size, and ATR-based SL & TP.
+                </p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap ${
+                  autoAiRunning
+                    ? 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                }`}
+              >
+                {autoAiRunning ? 'AI Running' : 'Stopped'}
+              </span>
             </div>
-          )}
 
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">Target MT5 Account</label>
-            <select
-              value={activeAccount?.id || ''}
-              onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
-            >
-              {accounts.length === 0 ? (
-                <option value="">No MT5 account connected</option>
-              ) : (
-                accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.broker_name} #{a.login} (${a.equity.toLocaleString()})
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
+            {error && (
+              <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
 
-          <div className="flex items-center gap-2 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setIsGlobal(false)}
-              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                !isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Single Symbol Bot
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsGlobal(true)}
-              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Global Multi-Asset Bot
-            </button>
-          </div>
-
-          {!isGlobal && (
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Symbol</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Target MT5 Account</label>
               <select
-                value={botSymbol}
-                onChange={(e) => setBotSymbol(e.target.value)}
+                value={activeAccount?.id || ''}
+                onChange={(e) => setSelectedAccountId(e.target.value)}
                 className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
               >
-                {ticks.map((t) => (
-                  <option key={t.symbol} value={t.symbol}>
-                    {t.symbol} — {t.name}
-                  </option>
-                ))}
+                {accounts.length === 0 ? (
+                  <option value="">No MT5 account connected</option>
+                ) : (
+                  accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.broker_name} #{a.login} (${a.equity.toLocaleString()})
+                    </option>
+                  ))
+                )}
               </select>
             </div>
-          )}
 
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">Strategy Engine</label>
-            <select
-              value={strategyId}
-              onChange={(e) => setStrategyId(e.target.value)}
-              className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+            <div className="flex items-center gap-2 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setIsGlobal(true)}
+                className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                All Broker Symbols
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsGlobal(false)}
+                className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  !isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Single Symbol
+              </button>
+            </div>
+
+            {!isGlobal && (
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">Symbol</label>
+                <select
+                  value={botSymbol}
+                  onChange={(e) => setBotSymbol(e.target.value)}
+                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                >
+                  {brokerSymbols.map((t) => (
+                    <option key={t.symbol} value={t.symbol}>
+                      {t.symbol} — {t.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Strategy Selection</span>
+                <span className="text-emerald-400 font-medium">Auto-Best (5 Engines)</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Position Sizing (Lots)</span>
+                <span className="text-white font-mono">AI Equity & Confidence</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Stop Loss & Take Profit</span>
+                <span className="text-white font-mono">Dynamic 1.5x ATR / 1.9R</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={togglingAi}
+              onClick={() => handleToggleAutoAi()}
+              className={`w-full py-3 px-4 rounded-xl text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-50 ${
+                autoAiRunning
+                  ? 'bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600'
+                  : 'bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500'
+              }`}
             >
-              {strategies.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({s.sourceFramework})
-                </option>
-              ))}
-            </select>
+              {autoAiRunning ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+              <span>
+                {!isSubscribed
+                  ? 'Unlock Subscription to Run AI'
+                  : accounts.length === 0
+                    ? 'Connect MT5 Broker First'
+                    : togglingAi
+                      ? 'Updating Engine...'
+                      : autoAiRunning
+                        ? `Stop Auto AI (${isGlobal ? 'All Symbols' : botSymbol})`
+                        : `Run Auto AI (${isGlobal ? 'All Symbols' : botSymbol})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowCustomForm((v) => !v)}
+              className="w-full text-center text-xs text-slate-400 hover:text-emerald-400 pt-1 cursor-pointer"
+            >
+              {showCustomForm ? 'Hide custom manual strategy settings' : 'Configure custom single-strategy override'}
+            </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Risk %</label>
-              <input
-                type="number"
-                min="0.2"
-                max="5"
-                step="0.2"
-                value={riskPercent}
-                onChange={(e) => setRiskPercent(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-white"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">SL Pips</label>
-              <input
-                type="number"
-                min="5"
-                value={stopLossPips}
-                onChange={(e) => setStopLossPips(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-white"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">TP Pips</label>
-              <input
-                type="number"
-                min="10"
-                value={takeProfitPips}
-                onChange={(e) => setTakeProfitPips(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-white"
-              />
-            </div>
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full py-2.5 px-4 rounded-lg bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-white text-sm font-medium flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <Bot className="w-4 h-4" />
-            <span>{submitting ? 'Deploying...' : 'Launch Algorithmic Bot'}</span>
-          </button>
-        </form>
+          {showCustomForm && (
+            <form
+              onSubmit={handleDeployCustomBot}
+              className="bg-[#111827] border border-slate-800 rounded-2xl p-5 space-y-3.5"
+            >
+              <div className="text-sm font-semibold text-white">Custom Strategy Override</div>
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Strategy Engine</label>
+                <select
+                  value={strategyId}
+                  onChange={(e) => setStrategyId(e.target.value)}
+                  className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-xs text-white"
+                >
+                  {strategies
+                    .filter((s) => s.id !== 'auto_ai')
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.sourceFramework})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Risk %</label>
+                  <input
+                    type="number"
+                    min="0.2"
+                    max="5"
+                    step="0.2"
+                    value={riskPercent}
+                    onChange={(e) => setRiskPercent(e.target.value)}
+                    className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">SL Pips</label>
+                  <input
+                    type="number"
+                    min="5"
+                    value={stopLossPips}
+                    onChange={(e) => setStopLossPips(e.target.value)}
+                    className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">TP Pips</label>
+                  <input
+                    type="number"
+                    min="10"
+                    value={takeProfitPips}
+                    onChange={(e) => setTakeProfitPips(e.target.value)}
+                    className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-xs font-mono tabular-nums text-white"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Bot className="w-4 h-4" />
+                <span>{submitting ? 'Deploying...' : 'Deploy Custom Bot'}</span>
+              </button>
+            </form>
+          )}
+        </div>
 
         {/* Active Bots List & Strategy Architecture Reference */}
         <div className="lg:col-span-7 space-y-6">
           <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-white">Active & Configured Bots</h3>
+              <h3 className="text-base font-semibold text-white">Active AI & Algorithmic Bots</h3>
               <span className="text-xs font-mono text-slate-400">
                 {bots.filter((b) => b.is_enabled === 1).length} / {bots.length} running
               </span>
@@ -513,13 +675,14 @@ export function BotsAndMt5View({
 
             {bots.length === 0 ? (
               <div className="p-6 rounded-xl bg-[#0B0F17] border border-slate-800 text-xs text-slate-400 text-center">
-                No bots deployed yet. Configure a single-symbol or global bot on the left to start automated execution.
+                No automated bots active yet. Click Run Auto AI on the left to start autonomous trading.
               </div>
             ) : (
               <div className="space-y-3">
                 {bots.map((b) => {
                   const strat = strategies.find((s) => s.id === b.strategy_id);
                   const active = b.is_enabled === 1;
+                  const isAutoAi = b.strategy_id === 'auto_ai';
                   return (
                     <div
                       key={b.id}
@@ -528,16 +691,18 @@ export function BotsAndMt5View({
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2.5">
                           <span className="text-sm font-semibold text-white">
-                            {b.is_global || b.symbol === '*' ? 'Global Multi-Asset Basket' : b.symbol}
+                            {b.is_global || b.symbol === '*' ? 'All Broker Symbols' : b.symbol}
                           </span>
                           <span className="text-xs text-slate-500">·</span>
                           <span className="text-xs text-emerald-400">{strat?.name || b.strategy_id}</span>
                         </div>
                         <div className="text-xs text-slate-400 font-mono">
-                          Risk {b.risk_percent}% · SL {b.stop_loss_pips}p / TP {b.take_profit_pips}p · {b.timeframe}
+                          {isAutoAi
+                            ? 'Autonomous Lot Sizing · Dynamic ATR SL & TP'
+                            : `Risk ${b.risk_percent}% · SL ${b.stop_loss_pips}p / TP ${b.take_profit_pips}p · ${b.timeframe}`}
                         </div>
                         {b.last_signal && (
-                          <div className="text-[11px] text-slate-400 truncate">Last signal: {b.last_signal}</div>
+                          <div className="text-[11px] text-slate-400 truncate">Last decision: {b.last_signal}</div>
                         )}
                       </div>
 
@@ -552,7 +717,7 @@ export function BotsAndMt5View({
                           }`}
                         >
                           <Power className="w-3.5 h-3.5" />
-                          <span>{active ? 'Running' : 'Paused'}</span>
+                          <span>{active ? 'Running' : 'Stopped'}</span>
                         </button>
                         <button
                           type="button"
@@ -573,7 +738,7 @@ export function BotsAndMt5View({
           <div className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-3">
             <div className="flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-emerald-400" />
-              <h3 className="text-sm font-semibold text-white">Strategy Engines & Risk Discipline</h3>
+              <h3 className="text-sm font-semibold text-white">Strategy Engines Evaluated by Autonomous AI</h3>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {strategies.map((s) => (

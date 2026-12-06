@@ -1,4 +1,33 @@
+import { auth } from './firebase';
+
 let inMemoryToken: string | null = null;
+
+export class ApiError extends Error {
+  public readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function isNotFoundApiError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
+export function getApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+  return configured.trim().replace(/\/+$/, '');
+}
+
+export function getWsBaseUrl(): string {
+  const apiBase = getApiBaseUrl();
+  if (apiBase) {
+    return apiBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}`;
+}
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
@@ -16,9 +45,20 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
+  if (auth.currentUser && !headers.has('X-Firebase-Token')) {
+    try {
+      const fbToken = await auth.currentUser.getIdToken();
+      if (fbToken) {
+        headers.set('X-Firebase-Token', fbToken);
+      }
+    } catch {
+      // proceed without Firebase header if token refresh fails
+    }
+  }
   headers.set('X-Requested-With', 'QuantBridgeSPA');
 
-  const response = await fetch(url, {
+  const targetUrl = /^https?:\/\//i.test(url) ? url : `${getApiBaseUrl()}${url}`;
+  const response = await fetch(targetUrl, {
     ...options,
     headers,
     credentials: 'include',
@@ -36,7 +76,8 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
 
   if (!response.ok) {
     const errObj = data as { error?: string; message?: string };
-    throw new Error(errObj.error || errObj.message || `Request failed (${response.status})`);
+    const msg = errObj.error || errObj.message || `Request failed (${response.status})`;
+    throw new ApiError(msg, response.status);
   }
 
   return data as T;

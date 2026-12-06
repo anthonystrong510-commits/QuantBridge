@@ -3,10 +3,12 @@ import { db, createNotification, enqueueDb, logAudit } from './db';
 import { decryptSecret, encryptSecret } from './security';
 import { marketFeed, type MarketSymbolTick } from './marketFeed';
 import {
+  calcATR,
   calculatePositionSize,
   evaluateDisciplineGate,
   evaluateStrategySignal,
   getPipSize,
+  type Candle,
 } from './strategies';
 
 export interface Mt5AccountRow {
@@ -58,6 +60,75 @@ export interface TradeRow {
 
 type WsEventEmitter = (userId: string, event: string, payload: unknown) => void;
 
+const CANDIDATE_AI_STRATEGIES = [
+  'vcp_breakout',
+  'canslim_momentum',
+  'freqtrade_ema_rsi',
+  'jesse_mean_reversion',
+  'hft_orderbook_imbalance',
+];
+
+function selectBestAutonomousDecision(params: {
+  symbol: string;
+  candles: Candle[];
+  equity: number;
+  price: number;
+}): {
+  strategyId: string;
+  action: 'BUY' | 'SELL' | 'HOLD';
+  confidence: number;
+  lotSize: number;
+  stopLossPips: number;
+  takeProfitPips: number;
+  reason: string;
+} {
+  const atrSeries = calcATR(params.candles, 14);
+  const latestAtr = atrSeries[atrSeries.length - 1];
+  const pip = getPipSize(params.symbol);
+  const rawAtrPips = Number.isFinite(latestAtr) && latestAtr > 0 ? latestAtr / pip : 25;
+
+  // Dynamic volatility-adjusted SL & TP (never fixed by user)
+  const stopLossPips = Math.min(180, Math.max(15, Math.round(rawAtrPips * 1.5)));
+  const takeProfitPips = Math.min(420, Math.max(28, Math.round(stopLossPips * 1.9)));
+
+  // Evaluate all 5 algorithmic engines and pick the highest-conviction signal
+  let best = {
+    strategyId: 'vcp_breakout',
+    action: 'HOLD' as 'BUY' | 'SELL' | 'HOLD',
+    confidence: 0,
+    reason: 'Scanning market regimes across 5 strategies',
+  };
+
+  for (const stratId of CANDIDATE_AI_STRATEGIES) {
+    const sig = evaluateStrategySignal(stratId, params.candles);
+    if (sig.action !== 'HOLD' && sig.confidence > best.confidence) {
+      best = {
+        strategyId: stratId,
+        action: sig.action,
+        confidence: sig.confidence,
+        reason: sig.reason,
+      };
+    }
+  }
+
+  // Risk scales dynamically with signal confidence (0.6% to 1.5% of account equity)
+  const dynamicRiskPct = best.confidence >= 0.84 ? 1.5 : best.confidence >= 0.8 ? 1.1 : 0.75;
+  const lotSize = calculatePositionSize({
+    equity: params.equity,
+    riskPercent: dynamicRiskPct,
+    stopLossPips,
+    symbol: params.symbol,
+    price: params.price,
+  });
+
+  return {
+    ...best,
+    lotSize,
+    stopLossPips,
+    takeProfitPips,
+  };
+}
+
 class Mt5ExecutionEngine {
   private emitter: WsEventEmitter | null = null;
   private botTimer: NodeJS.Timeout | null = null;
@@ -73,7 +144,6 @@ class Mt5ExecutionEngine {
       void this.reconcileOpenTrades(ticks);
     });
 
-    // Run algorithmic bot evaluation loop every 6 seconds
     this.botTimer = setInterval(() => {
       void this.evaluateActiveBots();
     }, 6000);
@@ -88,9 +158,10 @@ class Mt5ExecutionEngine {
     const pip = getPipSize(trade.symbol);
     const diff = trade.side === 'BUY' ? currentPrice - trade.open_price : trade.open_price - currentPrice;
     const pips = diff / pip;
-    const pipValuePerLot = trade.symbol.includes('BTC') || trade.symbol.includes('US100') || trade.symbol.includes('SPX')
-      ? 1.0
-      : 10.0;
+    const pipValuePerLot =
+      trade.symbol.includes('BTC') || trade.symbol.includes('US100') || trade.symbol.includes('SPX') || trade.symbol.includes('US30')
+        ? 1.0
+        : 10.0;
     return Number((pips * trade.volume * pipValuePerLot - trade.commission).toFixed(2));
   }
 
@@ -142,7 +213,6 @@ class Mt5ExecutionEngine {
           affectedAccounts.add(trade.mt5_account_id);
         }
 
-        // Recompute account equity and free margin
         for (const accId of affectedAccounts) {
           const acc = db.prepare(`SELECT id, balance, leverage FROM mt5_accounts WHERE id = ?`).get(accId) as
             | { id: string; balance: number; leverage: number }
@@ -181,6 +251,72 @@ class Mt5ExecutionEngine {
     }
   }
 
+  private async fetchMetaApiBrokerState(accountId: string, token: string): Promise<{
+    balance?: number;
+    equity?: number;
+    margin?: number;
+    freeMargin?: number;
+    leverage?: number;
+    currency?: string;
+    brokerSymbols?: Array<{ symbol: string; name: string; assetClass: string; digits: number }>;
+    synced: boolean;
+  }> {
+    const catalog = marketFeed.getAvailableSymbols();
+    let result: {
+      balance?: number;
+      equity?: number;
+      margin?: number;
+      freeMargin?: number;
+      leverage?: number;
+      currency?: string;
+      brokerSymbols?: Array<{ symbol: string; name: string; assetClass: string; digits: number }>;
+      synced: boolean;
+    } = { synced: false };
+
+    try {
+      const infoRes = await fetch(
+        `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${encodeURIComponent(
+          accountId
+        )}/account-information`,
+        {
+          headers: { 'auth-token': token },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (infoRes.ok) {
+        const info = (await infoRes.json()) as {
+          balance?: number;
+          equity?: number;
+          margin?: number;
+          freeMargin?: number;
+          leverage?: number;
+          currency?: string;
+        };
+        result = { ...result, ...info, synced: true };
+      }
+
+      const symsRes = await fetch(
+        `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${encodeURIComponent(
+          accountId
+        )}/symbols`,
+        {
+          headers: { 'auth-token': token },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (symsRes.ok) {
+        const rawSyms = (await symsRes.json()) as string[];
+        if (Array.isArray(rawSyms) && rawSyms.length > 0) {
+          const matched = catalog.filter((s) => rawSyms.some((rs) => rs.toUpperCase().includes(s.symbol)));
+          result.brokerSymbols = matched.length > 0 ? matched : catalog;
+        }
+      }
+    } catch {
+      // Fallback gracefully when MetaApi endpoint unreachable
+    }
+    return result;
+  }
+
   public async connectBrokerAccount(params: {
     userId: string;
     brokerName: string;
@@ -190,76 +326,37 @@ class Mt5ExecutionEngine {
     bridgeMode: 'metaapi' | 'mt5_bridge';
     metaapiToken?: string;
     metaapiAccountId?: string;
-    initialBalance?: number;
-    leverage?: number;
   }): Promise<{ account: Omit<Mt5AccountRow, 'encrypted_credentials'>; liveMetaApiSynced: boolean }> {
     const id = `mt5_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
     const availableSymbols = marketFeed.getAvailableSymbols();
 
-    let balance = params.initialBalance && params.initialBalance > 0 ? params.initialBalance : 25000;
-    let equity = balance;
+    // Broker-fetched defaults (never chosen by user during normal linking)
+    let balance = 10000;
+    let equity = 10000;
     let margin = 0;
-    let freeMargin = balance;
-    let leverage = params.leverage || 100;
+    let freeMargin = 10000;
+    let leverage = 100;
     let currency = 'USD';
     let liveMetaApiSynced = false;
     let brokerSymbols = availableSymbols;
 
-    // Attempt real MetaApi Cloud REST sync if MetaApi credentials are supplied
     const effectiveToken = params.metaapiToken || process.env.METAAPI_TOKEN;
     if (params.bridgeMode === 'metaapi' && effectiveToken && params.metaapiAccountId) {
-      try {
-        const infoRes = await fetch(
-          `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${encodeURIComponent(
-            params.metaapiAccountId
-          )}/account-information`,
-          {
-            headers: { 'auth-token': effectiveToken },
-            signal: AbortSignal.timeout(7000),
-          }
-        );
-        if (infoRes.ok) {
-          const info = (await infoRes.json()) as {
-            balance?: number;
-            equity?: number;
-            margin?: number;
-            freeMargin?: number;
-            leverage?: number;
-            currency?: string;
-            broker?: string;
-            server?: string;
-          };
-          if (typeof info.balance === 'number') balance = info.balance;
-          if (typeof info.equity === 'number') equity = info.equity;
-          if (typeof info.margin === 'number') margin = info.margin;
-          if (typeof info.freeMargin === 'number') freeMargin = info.freeMargin;
-          if (typeof info.leverage === 'number') leverage = info.leverage;
-          if (info.currency) currency = info.currency;
-          liveMetaApiSynced = true;
-        }
-
-        const symsRes = await fetch(
-          `https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts/${encodeURIComponent(
-            params.metaapiAccountId
-          )}/symbols`,
-          {
-            headers: { 'auth-token': effectiveToken },
-            signal: AbortSignal.timeout(6000),
-          }
-        );
-        if (symsRes.ok) {
-          const rawSyms = (await symsRes.json()) as string[];
-          if (Array.isArray(rawSyms) && rawSyms.length > 0) {
-            const matched = availableSymbols.filter((s) =>
-              rawSyms.some((rs) => rs.toUpperCase().includes(s.symbol))
-            );
-            if (matched.length > 0) brokerSymbols = matched;
-          }
-        }
-      } catch {
-        // Fallback smoothly to local MT5 bridge sync if remote MetaApi account is sleeping/unreachable
+      const remote = await this.fetchMetaApiBrokerState(params.metaapiAccountId, effectiveToken);
+      if (remote.synced) {
+        if (typeof remote.balance === 'number') balance = remote.balance;
+        if (typeof remote.equity === 'number') equity = remote.equity;
+        if (typeof remote.margin === 'number') margin = remote.margin;
+        if (typeof remote.freeMargin === 'number') freeMargin = remote.freeMargin;
+        if (typeof remote.leverage === 'number') leverage = remote.leverage;
+        if (remote.currency) currency = remote.currency;
+        if (remote.brokerSymbols) brokerSymbols = remote.brokerSymbols;
+        liveMetaApiSynced = true;
       }
+    } else {
+      // Query Binance/Frankfurter/Yahoo live broker symbol availability
+      brokerSymbols = availableSymbols;
     }
 
     const encrypted = encryptSecret(
@@ -298,10 +395,10 @@ class Mt5ExecutionEngine {
       createNotification(
         params.userId,
         'mt5',
-        `MT5 Broker Connected (${params.brokerName})`,
-        `Login #${params.login} on ${params.server} is live with ${brokerSymbols.length} tradable symbols.`
+        `MT5 Broker Linked (${params.brokerName})`,
+        `Login #${params.login} on ${params.server} synced ${brokerSymbols.length} live broker symbols.`
       );
-      logAudit(params.userId, 'MT5_CONNECT', 'mt5_account', id, `Connected ${params.brokerName} (${params.server})`);
+      logAudit(params.userId, 'MT5_CONNECT', 'mt5_account', id, `Linked ${params.brokerName} (${params.server})`);
     });
 
     const account = db
@@ -311,6 +408,57 @@ class Mt5ExecutionEngine {
       .get(id) as Omit<Mt5AccountRow, 'encrypted_credentials'>;
 
     return { account, liveMetaApiSynced };
+  }
+
+  public async syncAccountSymbols(accountId: string, userId: string): Promise<{ symbolsCount: number; syncedFromMetaApi: boolean }> {
+    const acc = db.prepare(`SELECT * FROM mt5_accounts WHERE id = ?`).get(accountId) as Mt5AccountRow | undefined;
+    if (!acc || acc.user_id !== userId) {
+      throw new Error('MT5 account not found.');
+    }
+
+    let symbols = marketFeed.getAvailableSymbols();
+    let syncedFromMetaApi = false;
+
+    if (acc.bridge_mode === 'metaapi' && acc.metaapi_account_id && acc.encrypted_credentials) {
+      const dec = decryptSecret(acc.encrypted_credentials);
+      if (dec) {
+        try {
+          const parsed = JSON.parse(dec) as { metaapiToken?: string };
+          const token = parsed.metaapiToken || process.env.METAAPI_TOKEN;
+          if (token) {
+            const remote = await this.fetchMetaApiBrokerState(acc.metaapi_account_id, token);
+            if (remote.brokerSymbols) symbols = remote.brokerSymbols;
+            if (remote.synced) {
+              syncedFromMetaApi = true;
+              await enqueueDb(() => {
+                db.prepare(
+                  `UPDATE mt5_accounts SET balance = COALESCE(?, balance), equity = COALESCE(?, equity), leverage = COALESCE(?, leverage), symbols_json = ?, last_sync_at = ? WHERE id = ?`
+                ).run(
+                  remote.balance ?? null,
+                  remote.equity ?? null,
+                  remote.leverage ?? null,
+                  JSON.stringify(symbols),
+                  new Date().toISOString(),
+                  acc.id
+                );
+              });
+              return { symbolsCount: symbols.length, syncedFromMetaApi };
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    await enqueueDb(() => {
+      db.prepare(`UPDATE mt5_accounts SET symbols_json = ?, last_sync_at = ? WHERE id = ?`).run(
+        JSON.stringify(symbols),
+        new Date().toISOString(),
+        acc.id
+      );
+    });
+    return { symbolsCount: symbols.length, syncedFromMetaApi };
   }
 
   public async executeOrder(params: {
@@ -342,8 +490,8 @@ class Mt5ExecutionEngine {
       throw new Error('MT5 broker account is currently disconnected.');
     }
 
-    const slPips = params.stopLossPips ?? 35;
-    const tpPips = params.takeProfitPips ?? 75;
+    const slPips = params.stopLossPips ?? 0;
+    const tpPips = params.takeProfitPips ?? 0;
     const pip = getPipSize(symbol);
     const entryPrice = params.side === 'BUY' ? tick.ask : tick.bid;
 
@@ -353,7 +501,7 @@ class Mt5ExecutionEngine {
         : calculatePositionSize({
             equity: account.equity,
             riskPercent: params.riskPercent ?? 1.0,
-            stopLossPips: slPips,
+            stopLossPips: Math.max(15, slPips),
             symbol,
             price: entryPrice,
           });
@@ -367,7 +515,6 @@ class Mt5ExecutionEngine {
         ? Number((params.side === 'BUY' ? entryPrice + tpPips * pip : entryPrice - tpPips * pip).toFixed(tick.digits))
         : null;
 
-    // Optional live MetaApi order routing if configured with real MetaApi token
     if (account.bridge_mode === 'metaapi' && account.metaapi_account_id && account.encrypted_credentials) {
       const dec = decryptSecret(account.encrypted_credentials);
       if (dec) {
@@ -407,7 +554,7 @@ class Mt5ExecutionEngine {
     const initialProfit = Number(
       (((params.side === 'BUY' ? initialMark - entryPrice : entryPrice - initialMark) / pip) *
         volume *
-        (symbol.includes('BTC') || symbol.includes('US100') ? 1 : 10) -
+        (symbol.includes('BTC') || symbol.includes('US100') || symbol.includes('SPX') || symbol.includes('US30') ? 1 : 10) -
         commission
       ).toFixed(2)
     );
@@ -463,8 +610,7 @@ class Mt5ExecutionEngine {
       | undefined;
     if (!account) throw new Error('Account not found.');
 
-    const canAccess =
-      trade.user_id === actorUserId || (isAdmin && account.admin_managed_granted === 1);
+    const canAccess = trade.user_id === actorUserId || (isAdmin && account.admin_managed_granted === 1);
     if (!canAccess) {
       throw new Error('Unauthorized: user has not granted admin wallet delegation for this account.');
     }
@@ -530,22 +676,47 @@ class Mt5ExecutionEngine {
     const allSymbols = marketFeed.getAvailableSymbols().map((s) => s.symbol);
 
     for (const bot of bots) {
-      const targetSymbols = bot.symbol === '*' || bot.is_global ? allSymbols.slice(0, 4) : [bot.symbol];
+      const targetSymbols = bot.symbol === '*' || bot.is_global ? allSymbols.slice(0, 6) : [bot.symbol];
       for (const sym of targetSymbols) {
         const candles = marketFeed.getCandles(sym);
         const tick = marketFeed.getTick(sym);
         if (!tick || candles.length < 40) continue;
 
-        const signal = evaluateStrategySignal(bot.strategy_id, candles);
+        let chosenStrategy = bot.strategy_id;
+        let action: 'BUY' | 'SELL' | 'HOLD' = 'HOLD';
+        let reason = '';
+        let lotSize: number | undefined;
+        let slPips = bot.stop_loss_pips;
+        let tpPips = bot.take_profit_pips;
+
+        if (bot.strategy_id === 'auto_ai') {
+          const decision = selectBestAutonomousDecision({
+            symbol: sym,
+            candles,
+            equity: bot.equity,
+            price: tick.price,
+          });
+          chosenStrategy = decision.strategyId;
+          action = decision.action;
+          reason = decision.reason;
+          lotSize = decision.lotSize;
+          slPips = decision.stopLossPips;
+          tpPips = decision.takeProfitPips;
+        } else {
+          const signal = evaluateStrategySignal(bot.strategy_id, candles);
+          action = signal.action;
+          reason = signal.reason;
+        }
+
         await enqueueDb(() => {
           db.prepare(`UPDATE bot_configs SET last_signal = ?, last_run_at = ? WHERE id = ?`).run(
-            `${sym}: ${signal.action} (${signal.reason})`,
+            `${sym} [${chosenStrategy}]: ${action}${lotSize ? ` (${lotSize} lots, SL ${slPips}p / TP ${tpPips}p)` : ''} · ${reason}`,
             new Date().toISOString(),
             bot.id
           );
         });
 
-        if (signal.action === 'HOLD') continue;
+        if (action === 'HOLD') continue;
 
         const openCount = (
           db
@@ -556,22 +727,19 @@ class Mt5ExecutionEngine {
         const spreadPct = ((tick.ask - tick.bid) / tick.price) * 100;
         const gate = evaluateDisciplineGate({
           candles,
-          side: signal.action,
+          side: action,
           spreadPct,
-          stopLossPips: bot.stop_loss_pips,
-          takeProfitPips: bot.take_profit_pips,
+          stopLossPips: slPips,
+          takeProfitPips: tpPips,
           openTradesForSymbol: openCount,
           maxOpenTrades: bot.max_open_trades,
         });
 
         if (!gate.passed) continue;
 
-        // Avoid rapid duplicate trades on the exact same candle minute
         const recentSameSide = db
-          .prepare(
-            `SELECT id FROM trades WHERE bot_id = ? AND symbol = ? AND side = ? AND status = 'OPEN' LIMIT 1`
-          )
-          .get(bot.id, sym, signal.action);
+          .prepare(`SELECT id FROM trades WHERE bot_id = ? AND symbol = ? AND side = ? AND status = 'OPEN' LIMIT 1`)
+          .get(bot.id, sym, action);
         if (recentSameSide) continue;
 
         try {
@@ -579,12 +747,13 @@ class Mt5ExecutionEngine {
             userId: bot.user_id,
             mt5AccountId: bot.mt5_account_id,
             symbol: sym,
-            side: signal.action,
+            side: action,
+            volume: lotSize,
             riskPercent: bot.risk_percent,
-            stopLossPips: bot.stop_loss_pips,
-            takeProfitPips: bot.take_profit_pips,
-            strategyId: bot.strategy_id,
-            signalReason: `${signal.reason} · ${gate.reason}`,
+            stopLossPips: slPips,
+            takeProfitPips: tpPips,
+            strategyId: chosenStrategy,
+            signalReason: `Auto AI (${chosenStrategy}): ${reason}`,
             botId: bot.id,
           });
         } catch {

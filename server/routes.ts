@@ -1,9 +1,5 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import express, { type Express } from 'express';
-import { getApp, getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { db, enqueueDb, createNotification, logAudit } from './db';
 import {
   clearSessionCookie,
@@ -14,6 +10,7 @@ import {
   requireAuth,
   setSessionCookie,
   signSessionToken,
+  verifyFirebaseIdTokenAndResolveUser,
   verifyPassword,
   type AuthedRequest,
 } from './security';
@@ -194,61 +191,14 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         return;
       }
 
-      const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-      if (!fs.existsSync(cfgPath)) {
-        res.status(503).json({ error: 'Firebase configuration file not found.' });
-        return;
-      }
-      const fbCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      if (!fbCfg.projectId || fbCfg.projectId === 'remixed-project-id') {
-        res.status(503).json({ error: 'Firebase project is not provisioned yet.' });
-        return;
-      }
-
-      const adminApp = getApps().length ? getApp() : initAdminApp({ projectId: fbCfg.projectId });
-      const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
-      if (!decoded.email || decoded.email_verified !== true) {
-        res.status(401).json({ error: 'Verified Google email required.' });
-        return;
-      }
-
-      const cleanEmail = decoded.email.toLowerCase();
-      let existing = db.prepare(`SELECT id, role, is_suspended FROM users WHERE email = ?`).get(cleanEmail) as
-        | { id: string; role: string; is_suspended: number }
-        | undefined;
-
-      if (!existing) {
-        const id = `usr_${crypto.randomUUID()}`;
-        const adminCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
-        const role = adminCount === 0 || cleanEmail === 'muokltd@gmail.com' ? 'admin' : 'trader';
-        const subStatus = role === 'admin' ? 'active' : 'pending_payment';
-        const displayName = (decoded.name as string | undefined) || cleanEmail.split('@')[0];
-
-        await enqueueDb(() => {
-          db.prepare(
-            `INSERT INTO users (id, email, name, role, auth_provider, avatar_url, subscription_status, auto_renew, created_at)
-             VALUES (?, ?, ?, ?, 'google', ?, ?, 1, ?)`
-          ).run(id, cleanEmail, displayName, role, decoded.picture || null, subStatus, new Date().toISOString());
-          createNotification(
-            id,
-            'security',
-            'Firebase Google Account Connected',
-            `Signed in via Google (${cleanEmail}).`
-          );
-          logAudit(id, 'FIREBASE_GOOGLE_REGISTER', 'user', id, `Registered via Firebase Google (${cleanEmail})`);
-        });
-        existing = { id, role, is_suspended: 0 };
-      } else if (existing.is_suspended) {
-        res.status(403).json({ error: 'This account is currently suspended.' });
-        return;
-      }
-
-      const token = signSessionToken(existing.id, existing.role);
+      const user = await verifyFirebaseIdTokenAndResolveUser(idToken, true);
+      const token = signSessionToken(user.id, user.role);
       setSessionCookie(res, token);
-      const user = loadUserById(existing.id);
       res.json({ token, user });
     } catch (err) {
-      res.status(401).json({ error: err instanceof Error ? err.message : 'Firebase Google verification failed.' });
+      const msg = err instanceof Error ? err.message : 'Firebase Google verification failed.';
+      const status = msg.includes('suspended') ? 403 : 401;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -413,18 +363,15 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   app.post('/api/mt5/connect', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { brokerName, server, login, password, bridgeMode, metaapiToken, metaapiAccountId, initialBalance, leverage } =
-        req.body as {
-          brokerName?: string;
-          server?: string;
-          login?: string;
-          password?: string;
-          bridgeMode?: 'metaapi' | 'mt5_bridge';
-          metaapiToken?: string;
-          metaapiAccountId?: string;
-          initialBalance?: number;
-          leverage?: number;
-        };
+      const { brokerName, server, login, password, bridgeMode, metaapiToken, metaapiAccountId } = req.body as {
+        brokerName?: string;
+        server?: string;
+        login?: string;
+        password?: string;
+        bridgeMode?: 'metaapi' | 'mt5_bridge';
+        metaapiToken?: string;
+        metaapiAccountId?: string;
+      };
 
       if (!brokerName?.trim() || !server?.trim() || !login?.trim() || !password?.trim()) {
         res.status(400).json({ error: 'Broker name, MT5 server, login ID, and trading password are required.' });
@@ -440,13 +387,20 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         bridgeMode: bridgeMode === 'metaapi' ? 'metaapi' : 'mt5_bridge',
         metaapiToken,
         metaapiAccountId,
-        initialBalance: Number(initialBalance) || 25000,
-        leverage: Number(leverage) || 100,
       });
 
       res.status(201).json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to connect MT5 account.' });
+    }
+  });
+
+  app.post('/api/mt5/:id/sync-symbols', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const result = await mt5Engine.syncAccountSymbols(String(req.params.id), req.user!.id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to sync broker symbols.' });
     }
   });
 
@@ -546,10 +500,10 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         mt5AccountId,
         symbol,
         side,
-        volume: volume ? Number(volume) : undefined,
+        volume: volume ? Number(volume) : 0.01,
         riskPercent: riskPercent ? Number(riskPercent) : 1.0,
-        stopLossPips: stopLossPips !== undefined ? Number(stopLossPips) : 35,
-        takeProfitPips: takeProfitPips !== undefined ? Number(takeProfitPips) : 75,
+        stopLossPips: stopLossPips !== undefined ? Number(stopLossPips) : 0,
+        takeProfitPips: takeProfitPips !== undefined ? Number(takeProfitPips) : 0,
         strategyId: strategyId || 'manual',
         signalReason:
           req.user!.id !== acc.user_id ? 'Delegated Admin Order Execution' : 'Direct MT5 Web Execution',
@@ -575,6 +529,76 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
     res.json({ bots });
   });
 
+  // One-click Run / Stop Autonomous AI Trading (AI independently decides best algorithm, lot size, SL, and TP)
+  app.post('/api/bots/auto-toggle', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
+    try {
+      const { mt5AccountId, symbol, isGlobal } = req.body as {
+        mt5AccountId?: string;
+        symbol?: string;
+        isGlobal?: boolean;
+      };
+      if (!mt5AccountId) {
+        res.status(400).json({ error: 'MT5 account is required.' });
+        return;
+      }
+
+      const acc = db.prepare(`SELECT * FROM mt5_accounts WHERE id = ?`).get(mt5AccountId) as Mt5AccountRow | undefined;
+      if (!acc || (acc.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc.admin_managed_granted === 1))) {
+        res.status(403).json({ error: 'Unauthorized MT5 account.' });
+        return;
+      }
+
+      const targetSymbol = isGlobal ? '*' : (symbol || 'BTCUSDT').toUpperCase();
+      const existing = db
+        .prepare(
+          `SELECT * FROM bot_configs WHERE mt5_account_id = ? AND symbol = ? AND strategy_id = 'auto_ai' LIMIT 1`
+        )
+        .get(mt5AccountId, targetSymbol) as { id: string; is_enabled: number } | undefined;
+
+      if (existing) {
+        const next = existing.is_enabled === 1 ? 0 : 1;
+        await enqueueDb(() => {
+          db.prepare(`UPDATE bot_configs SET is_enabled = ? WHERE id = ?`).run(next, existing.id);
+          const notif = createNotification(
+            acc.user_id,
+            'trade',
+            `Autonomous AI ${next ? 'Started' : 'Stopped'}`,
+            `${isGlobal ? 'All broker symbols' : targetSymbol} on ${acc.broker_name} #${acc.login} is now ${
+              next ? 'running autonomously (auto lot, SL & TP)' : 'stopped'
+            }.`
+          );
+          emitToUser(acc.user_id, 'notification', notif);
+        });
+        res.json({ is_enabled: next, id: existing.id });
+        return;
+      }
+
+      const id = `bot_${crypto.randomUUID()}`;
+      const now = new Date().toISOString();
+      await enqueueDb(() => {
+        db.prepare(
+          `INSERT INTO bot_configs (
+            id, user_id, mt5_account_id, symbol, strategy_id, is_enabled, is_global,
+            risk_percent, lot_size, stop_loss_pips, take_profit_pips, max_open_trades, timeframe, created_at
+          ) VALUES (?, ?, ?, ?, 'auto_ai', 1, ?, 1.0, 0.01, 25, 50, 3, 'Adaptive', ?)`
+        ).run(id, acc.user_id, mt5AccountId, targetSymbol, isGlobal ? 1 : 0, now);
+
+        const notif = createNotification(
+          acc.user_id,
+          'trade',
+          `Autonomous AI Started (${isGlobal ? 'All Broker Symbols' : targetSymbol})`,
+          `AI Engine is independently selecting the best algorithm, lot size, SL, and TP on ${acc.broker_name} #${acc.login}.`
+        );
+        emitToUser(acc.user_id, 'notification', notif);
+      });
+
+      const bot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(id);
+      res.status(201).json({ is_enabled: 1, bot });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to toggle AI trading.' });
+    }
+  });
+
   app.post('/api/bots', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
     try {
       const { mt5AccountId, symbol, strategyId, riskPercent, stopLossPips, takeProfitPips, maxOpenTrades, timeframe, isGlobal } =
@@ -590,8 +614,8 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
           isGlobal?: boolean;
         };
 
-      if (!mt5AccountId || !strategyId) {
-        res.status(400).json({ error: 'MT5 account and strategy are required.' });
+      if (!mt5AccountId) {
+        res.status(400).json({ error: 'MT5 account is required.' });
         return;
       }
 
@@ -603,6 +627,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
       const id = `bot_${crypto.randomUUID()}`;
       const targetSymbol = isGlobal ? '*' : (symbol || 'BTCUSDT').toUpperCase();
+      const effectiveStrategy = strategyId || 'auto_ai';
       const now = new Date().toISOString();
 
       await enqueueDb(() => {
@@ -610,26 +635,26 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
           `INSERT INTO bot_configs (
             id, user_id, mt5_account_id, symbol, strategy_id, is_enabled, is_global,
             risk_percent, lot_size, stop_loss_pips, take_profit_pips, max_open_trades, timeframe, created_at
-          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0.1, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0.01, ?, ?, ?, ?, ?)`
         ).run(
           id,
           acc.user_id,
           mt5AccountId,
           targetSymbol,
-          strategyId,
+          effectiveStrategy,
           isGlobal ? 1 : 0,
           Number(riskPercent) || 1.0,
           Number(stopLossPips) || 35,
           Number(takeProfitPips) || 75,
           Number(maxOpenTrades) || 3,
-          timeframe || '15m',
+          timeframe || (effectiveStrategy === 'auto_ai' ? 'Adaptive' : '15m'),
           now
         );
         const notif = createNotification(
           acc.user_id,
           'trade',
           `Bot Deployed: ${isGlobal ? 'Global Multi-Asset' : targetSymbol}`,
-          `Strategy ${strategyId} activated on ${acc.broker_name} #${acc.login}.`
+          `Strategy ${effectiveStrategy} activated on ${acc.broker_name} #${acc.login}.`
         );
         emitToUser(acc.user_id, 'notification', notif);
       });

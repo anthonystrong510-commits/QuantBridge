@@ -17,8 +17,6 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
   const [password, setPassword] = useState('');
   const [metaapiAccountId, setMetaapiAccountId] = useState('');
   const [metaapiToken, setMetaapiToken] = useState('');
-  const [initialBalance, setInitialBalance] = useState('25000');
-  const [leverage, setLeverage] = useState('100');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,8 +37,6 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
           bridgeMode,
           metaapiAccountId: bridgeMode === 'metaapi' ? metaapiAccountId : undefined,
           metaapiToken: bridgeMode === 'metaapi' ? metaapiToken : undefined,
-          initialBalance: Number(initialBalance) || 25000,
-          leverage: Number(leverage) || 100,
         }),
       });
       onConnected(res.account, res.liveMetaApiSynced);
@@ -58,7 +54,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-white">Connect MT5 Broker Account</h2>
-            <p className="text-xs text-slate-400">Encrypted AES-256-GCM credential vault · Real-time WebSocket sync</p>
+            <p className="text-xs text-slate-400">Encrypted AES-256-GCM credential vault · Real-time broker sync</p>
           </div>
           <button
             type="button"
@@ -74,7 +70,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
             <button
               type="button"
               onClick={() => setBridgeMode('mt5_bridge')}
-              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 bridgeMode === 'mt5_bridge' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -83,7 +79,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
             <button
               type="button"
               onClick={() => setBridgeMode('metaapi')}
-              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 bridgeMode === 'metaapi' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -183,36 +179,11 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-3.5">
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Account Capital (USD)</label>
-              <input
-                type="number"
-                min="100"
-                step="100"
-                value={initialBalance}
-                onChange={(e) => setInitialBalance(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-white focus:outline-none focus:border-emerald-500"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Leverage (1:X)</label>
-              <select
-                value={leverage}
-                onChange={(e) => setLeverage(e.target.value)}
-                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
-              >
-                <option value="30">1:30</option>
-                <option value="100">1:100</option>
-                <option value="200">1:200</option>
-                <option value="500">1:500</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
-            <Shield className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>Credentials are encrypted at rest and never exposed in browser storage.</span>
+          <div className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800/80 text-xs text-slate-400 flex items-start gap-2.5">
+            <Shield className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span>
+              Account balance, equity, leverage, and available broker symbols are synced directly from your MT5 bridge upon connection. Credentials are AES-256-GCM encrypted at rest.
+            </span>
           </div>
 
           <div className="flex items-center justify-end gap-3 pt-2">
@@ -228,7 +199,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
               disabled={loading}
               className="px-5 py-2 text-sm font-medium text-white rounded-lg bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:opacity-50 cursor-pointer"
             >
-              {loading ? 'Connecting Bridge...' : 'Connect MT5 Account'}
+              {loading ? 'Connecting & Syncing Symbols...' : 'Connect MT5 Account'}
             </button>
           </div>
         </form>

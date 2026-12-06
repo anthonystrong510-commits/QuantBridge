@@ -19,9 +19,19 @@ import {
   Lock,
   ArrowUpRight,
   ArrowDownRight,
+  Play,
+  Square,
+  Cpu,
 } from 'lucide-react';
-import { apiFetch, getAuthToken, setAuthToken } from './api';
-import { firebaseSignOut, syncMt5AccountToFirestore } from './firebase';
+import { apiFetch, getAuthToken, getWsBaseUrl, isNotFoundApiError, setAuthToken } from './api';
+import {
+  buildUserProfileFromFirebase,
+  consumeFirebaseRedirectResult,
+  firebaseSignOut,
+  syncFirebaseUserDocs,
+  syncMt5AccountToFirestore,
+  waitForInitialFirebaseUser,
+} from './firebase';
 import { AuthScreen } from './components/AuthScreen';
 import { CandlestickChart, SparklineChart } from './components/Charts';
 import { ConnectMt5Modal } from './components/ConnectMt5Modal';
@@ -76,15 +86,13 @@ export default function App() {
 
   const [connectMt5Open, setConnectMt5Open] = useState(false);
 
-  // Quick Order / Bot Ticket State
-  const [ticketMode, setTicketMode] = useState<'manual' | 'bot'>('manual');
+  // Quick Order / Auto AI Ticket State
+  const [ticketMode, setTicketMode] = useState<'manual' | 'auto_ai'>('manual');
   const [ticketAccountId, setTicketAccountId] = useState('');
-  const [ticketSide, setTicketSide] = useState<'BUY' | 'SELL'>('BUY');
   const [ticketVolume, setTicketVolume] = useState('0.10');
-  const [ticketStrategy, setTicketStrategy] = useState('vcp_breakout');
-  const [ticketRisk, setTicketRisk] = useState('1.0');
-  const [ticketSl, setTicketSl] = useState('35');
-  const [ticketTp, setTicketTp] = useState('75');
+  const [ticketSl, setTicketSl] = useState('');
+  const [ticketTp, setTicketTp] = useState('');
+  const [autoAiGlobal, setAutoAiGlobal] = useState(true);
   const [ticketLoading, setTicketLoading] = useState(false);
   const [ticketMsg, setTicketMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -122,17 +130,49 @@ export default function App() {
     }
   }, []);
 
-  // Check existing cookie session on initial load
+  // Check existing cookie / Firebase session on initial load
   useEffect(() => {
-    apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me')
-      .then((res) => {
+    let active = true;
+    (async () => {
+      try {
+        const redirected = await consumeFirebaseRedirectResult().catch(() => null);
+        if (redirected && active) {
+          void syncFirebaseUserDocs(redirected.user);
+          try {
+            const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/firebase-google', {
+              method: 'POST',
+              body: JSON.stringify({ idToken: redirected.idToken }),
+            });
+            setAuthToken(res.token);
+            if (active) setUser(res.user);
+            return;
+          } catch (err) {
+            if (isNotFoundApiError(err)) {
+              const profile = await buildUserProfileFromFirebase(redirected.user);
+              if (active) setUser(profile);
+              return;
+            }
+          }
+        }
+
+        const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me');
         if (res.token) setAuthToken(res.token);
-        setUser(res.user);
-      })
-      .catch(() => {
-        setUser(null);
-      })
-      .finally(() => setBooting(false));
+        if (active) setUser(res.user);
+      } catch (err) {
+        const fbUser = await waitForInitialFirebaseUser();
+        if (fbUser && (isNotFoundApiError(err) || (await fbUser.getIdToken().catch(() => null)))) {
+          const profile = await buildUserProfileFromFirebase(fbUser);
+          if (active) setUser(profile);
+        } else if (active) {
+          setUser(null);
+        }
+      } finally {
+        if (active) setBooting(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -141,20 +181,47 @@ export default function App() {
     void fetchCandlesForSymbol(selectedSymbol);
   }, [user, fetchAllWorkspaceData, fetchCandlesForSymbol, selectedSymbol]);
 
-  // Real-time WebSocket stream
+  // Real-time WebSocket stream with automatic REST polling fallback (for Vercel serverless)
   useEffect(() => {
     if (!user) return;
     const token = getAuthToken();
-    if (!token) return;
 
     let cancelled = false;
+    let openedOnce = false;
+    let failedAttempts = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const startFallbackPolling = () => {
+      if (pollTimer || cancelled) return;
+      pollTimer = setInterval(() => {
+        void fetchAllWorkspaceData();
+      }, 6000);
+    };
+
+    if (!token) {
+      startFallbackPolling();
+      return () => {
+        cancelled = true;
+        if (pollTimer) clearInterval(pollTimer);
+      };
+    }
 
     const connectWs = () => {
       if (cancelled) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
+      let openedThisSocket = false;
+      const ws = new WebSocket(`${getWsBaseUrl()}/ws?token=${encodeURIComponent(token)}`);
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        openedOnce = true;
+        openedThisSocket = true;
+        failedAttempts = 0;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
 
       ws.onmessage = (evt) => {
         try {
@@ -179,9 +246,16 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (!cancelled) {
-          reconnectTimer = setTimeout(connectWs, 4000);
+        if (cancelled) return;
+        if (!openedThisSocket) {
+          failedAttempts += 1;
         }
+        if (!openedOnce && failedAttempts >= 2) {
+          // Serverless environment without WebSocket upgrade support: use REST polling cleanly
+          startFallbackPolling();
+          return;
+        }
+        reconnectTimer = setTimeout(connectWs, 4000);
       };
     };
 
@@ -189,6 +263,7 @@ export default function App() {
     return () => {
       cancelled = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
       wsRef.current?.close();
     };
   }, [user, fetchAllWorkspaceData]);
@@ -215,8 +290,7 @@ export default function App() {
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
   };
 
-  const handleTicketSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleManualExecute = async (side: 'BUY' | 'SELL') => {
     if (!user) return;
     const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
     if (!isSubscribed) {
@@ -232,38 +306,60 @@ export default function App() {
     setTicketLoading(true);
     setTicketMsg(null);
     try {
-      if (ticketMode === 'manual') {
-        await apiFetch('/api/trades/execute', {
-          method: 'POST',
-          body: JSON.stringify({
-            mt5AccountId: targetAcc.id,
-            symbol: selectedSymbol,
-            side: ticketSide,
-            volume: Number(ticketVolume) || 0.1,
-            stopLossPips: Number(ticketSl) || 35,
-            takeProfitPips: Number(ticketTp) || 75,
-            strategyId: 'manual_web',
-          }),
-        });
-        setTicketMsg({ type: 'ok', text: `${ticketSide} ${ticketVolume} ${selectedSymbol} executed on MT5.` });
-      } else {
-        await apiFetch('/api/bots', {
-          method: 'POST',
-          body: JSON.stringify({
-            mt5AccountId: targetAcc.id,
-            symbol: selectedSymbol,
-            isGlobal: false,
-            strategyId: ticketStrategy,
-            riskPercent: Number(ticketRisk) || 1.0,
-            stopLossPips: Number(ticketSl) || 35,
-            takeProfitPips: Number(ticketTp) || 75,
-          }),
-        });
-        setTicketMsg({ type: 'ok', text: `Automated bot activated on ${selectedSymbol}.` });
-      }
+      await apiFetch('/api/trades/execute', {
+        method: 'POST',
+        body: JSON.stringify({
+          mt5AccountId: targetAcc.id,
+          symbol: selectedSymbol,
+          side,
+          volume: Number(ticketVolume) || 0.01,
+          stopLossPips: ticketSl.trim() ? Number(ticketSl) : 0,
+          takeProfitPips: ticketTp.trim() ? Number(ticketTp) : 0,
+          strategyId: 'manual_web',
+        }),
+      });
+      setTicketMsg({ type: 'ok', text: `${side} ${ticketVolume} ${selectedSymbol} executed on MT5.` });
       await fetchAllWorkspaceData();
     } catch (err) {
       setTicketMsg({ type: 'err', text: err instanceof Error ? err.message : 'Execution error.' });
+    } finally {
+      setTicketLoading(false);
+    }
+  };
+
+  const handleToggleAutoAiTicket = async () => {
+    if (!user) return;
+    const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
+    if (!isSubscribed) {
+      setActiveTab('wallet');
+      return;
+    }
+    const targetAcc = accounts.find((a) => a.id === ticketAccountId) || accounts[0];
+    if (!targetAcc) {
+      setConnectMt5Open(true);
+      return;
+    }
+
+    setTicketLoading(true);
+    setTicketMsg(null);
+    try {
+      const res = await apiFetch<{ is_enabled: number }>('/api/bots/auto-toggle', {
+        method: 'POST',
+        body: JSON.stringify({
+          mt5AccountId: targetAcc.id,
+          symbol: selectedSymbol,
+          isGlobal: autoAiGlobal,
+        }),
+      });
+      setTicketMsg({
+        type: 'ok',
+        text: res.is_enabled
+          ? `Autonomous AI started on ${autoAiGlobal ? 'all broker symbols' : selectedSymbol}.`
+          : `Autonomous AI stopped on ${autoAiGlobal ? 'all broker symbols' : selectedSymbol}.`,
+      });
+      await fetchAllWorkspaceData();
+    } catch (err) {
+      setTicketMsg({ type: 'err', text: err instanceof Error ? err.message : 'AI toggle error.' });
     } finally {
       setTicketLoading(false);
     }
@@ -295,6 +391,34 @@ export default function App() {
     () => ticks.find((t) => t.symbol === selectedSymbol) || ticks[0],
     [ticks, selectedSymbol]
   );
+
+  const selectedTicketAccount = useMemo(
+    () => accounts.find((a) => a.id === ticketAccountId) || accounts[0],
+    [accounts, ticketAccountId]
+  );
+
+  const ticketTicks = useMemo(() => {
+    if (!selectedTicketAccount?.symbols_json) return ticks;
+    try {
+      const syms = JSON.parse(selectedTicketAccount.symbols_json) as unknown;
+      if (Array.isArray(syms) && syms.length > 0) {
+        const set = new Set(syms.map((s) => String(s)));
+        const matched = ticks.filter((t) => set.has(t.symbol));
+        if (matched.length > 0) return matched;
+      }
+    } catch {
+      // fallback to full tick list
+    }
+    return ticks;
+  }, [selectedTicketAccount, ticks]);
+
+  const activeAutoAiTicketBot = useMemo(() => {
+    if (!selectedTicketAccount) return undefined;
+    const targetSym = autoAiGlobal ? '*' : selectedSymbol;
+    return bots.find(
+      (b) => b.mt5_account_id === selectedTicketAccount.id && b.strategy_id === 'auto_ai' && b.symbol === targetSym
+    );
+  }, [selectedTicketAccount, bots, autoAiGlobal, selectedSymbol]);
 
   const totalEquity = useMemo(() => accounts.reduce((s, a) => s + a.equity, 0), [accounts]);
   const totalBalance = useMemo(() => accounts.reduce((s, a) => s + a.balance, 0), [accounts]);
@@ -617,38 +741,38 @@ export default function App() {
 
               {/* Middle 2-Column Split: Execution Ticket (Left) + 4 Symbol Cards & Live Chart (Right) */}
               <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-                {/* Left Column: Execution & Strategy Ticket */}
+                {/* Left Column: Buy/Sell & Autonomous AI Ticket */}
                 <div className="lg:col-span-4 bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col justify-between space-y-4">
                   <div className="space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h2 className="text-base font-semibold text-white">Execution Ticket</h2>
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-base font-semibold text-white">Trade Terminal</h2>
                       <div className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
                         <button
                           type="button"
                           onClick={() => setTicketMode('manual')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                             ticketMode === 'manual' ? 'bg-slate-800 text-white' : 'text-slate-400'
                           }`}
                         >
-                          Manual
+                          Buy / Sell
                         </button>
                         <button
                           type="button"
-                          onClick={() => setTicketMode('bot')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                            ticketMode === 'bot' ? 'bg-emerald-600 text-white' : 'text-slate-400'
+                          onClick={() => setTicketMode('auto_ai')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                            ticketMode === 'auto_ai' ? 'bg-emerald-600 text-white' : 'text-slate-400'
                           }`}
                         >
-                          Auto Bot
+                          Auto AI
                         </button>
                       </div>
                     </div>
 
-                    <form onSubmit={handleTicketSubmit} className="space-y-3.5">
+                    <div className="space-y-3.5">
                       <div>
                         <label className="block text-xs text-slate-400 mb-1">MT5 Broker Account</label>
                         <select
-                          value={ticketAccountId || accounts[0]?.id || ''}
+                          value={selectedTicketAccount?.id || ''}
                           onChange={(e) => setTicketAccountId(e.target.value)}
                           className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
                         >
@@ -664,138 +788,206 @@ export default function App() {
                         </select>
                       </div>
 
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Symbol</label>
-                        <select
-                          value={selectedSymbol}
-                          onChange={(e) => setSelectedSymbol(e.target.value)}
-                          className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm font-medium text-white focus:outline-none focus:border-emerald-500"
-                        >
-                          {ticks.map((t) => (
-                            <option key={t.symbol} value={t.symbol}>
-                              {t.symbol} — {t.price.toFixed(t.digits)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
                       {ticketMode === 'manual' ? (
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <button
-                            type="button"
-                            onClick={() => setTicketSide('BUY')}
-                            className={`py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
-                              ticketSide === 'BUY'
-                                ? 'bg-emerald-600 border-emerald-500 text-white'
-                                : 'bg-[#0B0F17] border-slate-800 text-slate-400'
-                            }`}
-                          >
-                            <ArrowUpRight className="w-3.5 h-3.5" />
-                            <span>BUY {activeTick ? activeTick.ask.toFixed(activeTick.digits) : ''}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setTicketSide('SELL')}
-                            className={`py-2.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
-                              ticketSide === 'SELL'
-                                ? 'bg-rose-600 border-rose-500 text-white'
-                                : 'bg-[#0B0F17] border-slate-800 text-slate-400'
-                            }`}
-                          >
-                            <ArrowDownRight className="w-3.5 h-3.5" />
-                            <span>SELL {activeTick ? activeTick.bid.toFixed(activeTick.digits) : ''}</span>
-                          </button>
-                        </div>
+                        <>
+                          <div>
+                            <label className="block text-xs text-slate-400 mb-1">Broker Symbol</label>
+                            <select
+                              value={selectedSymbol}
+                              onChange={(e) => setSelectedSymbol(e.target.value)}
+                              className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm font-medium text-white focus:outline-none focus:border-emerald-500"
+                            >
+                              {ticketTicks.map((t) => (
+                                <option key={t.symbol} value={t.symbol}>
+                                  {t.symbol} — {t.price.toFixed(t.digits)}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">Lots</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0.01"
+                                value={ticketVolume}
+                                onChange={(e) => setTicketVolume(e.target.value)}
+                                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">SL Pips (Opt)</label>
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder="None"
+                                value={ticketSl}
+                                onChange={(e) => setTicketSl(e.target.value)}
+                                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white placeholder-slate-600"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-1">TP Pips (Opt)</label>
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder="None"
+                                value={ticketTp}
+                                onChange={(e) => setTicketTp(e.target.value)}
+                                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white placeholder-slate-600"
+                              />
+                            </div>
+                          </div>
+
+                          {ticketMsg && (
+                            <div
+                              className={`p-2.5 rounded-lg text-xs border ${
+                                ticketMsg.type === 'ok'
+                                  ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+                                  : 'bg-rose-950/50 border-rose-800 text-rose-200'
+                              }`}
+                            >
+                              {ticketMsg.text}
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2.5 pt-1">
+                            <button
+                              type="button"
+                              disabled={ticketLoading}
+                              onClick={() => handleManualExecute('BUY')}
+                              className="py-3 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-white text-xs font-semibold flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <span className="flex items-center gap-1">
+                                <ArrowUpRight className="w-3.5 h-3.5" /> BUY
+                              </span>
+                              <span className="font-mono text-[11px] opacity-90">
+                                {activeTick ? activeTick.ask.toFixed(activeTick.digits) : 'Market'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={ticketLoading}
+                              onClick={() => handleManualExecute('SELL')}
+                              className="py-3 px-3 rounded-xl bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-400 hover:to-rose-500 text-white text-xs font-semibold flex flex-col items-center justify-center gap-0.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <span className="flex items-center gap-1">
+                                <ArrowDownRight className="w-3.5 h-3.5" /> SELL
+                              </span>
+                              <span className="font-mono text-[11px] opacity-90">
+                                {activeTick ? activeTick.bid.toFixed(activeTick.digits) : 'Market'}
+                              </span>
+                            </button>
+                          </div>
+                        </>
                       ) : (
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Algorithmic Strategy</label>
-                          <select
-                            value={ticketStrategy}
-                            onChange={(e) => setTicketStrategy(e.target.value)}
-                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+                        <>
+                          <div className="flex items-center gap-1.5 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+                            <button
+                              type="button"
+                              onClick={() => setAutoAiGlobal(true)}
+                              className={`flex-1 py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                                autoAiGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              All Broker Symbols
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAutoAiGlobal(false)}
+                              className={`flex-1 py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                                !autoAiGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Single Symbol
+                            </button>
+                          </div>
+
+                          {!autoAiGlobal && (
+                            <div>
+                              <label className="block text-xs text-slate-400 mb-1">Target Symbol</label>
+                              <select
+                                value={selectedSymbol}
+                                onChange={(e) => setSelectedSymbol(e.target.value)}
+                                className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2.5 text-sm font-medium text-white focus:outline-none focus:border-emerald-500"
+                              >
+                                {ticketTicks.map((t) => (
+                                  <option key={t.symbol} value={t.symbol}>
+                                    {t.symbol} — {t.price.toFixed(t.digits)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-2 text-xs">
+                            <div className="flex items-center gap-2 font-medium text-white">
+                              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Autonomous AI Decisions</span>
+                            </div>
+                            <div className="flex items-center justify-between text-slate-400">
+                              <span>Algorithm</span>
+                              <span className="text-emerald-400">Auto-Best Selection</span>
+                            </div>
+                            <div className="flex items-center justify-between text-slate-400">
+                              <span>Lot Sizing</span>
+                              <span className="text-slate-200 font-mono">AI Equity-Scaled</span>
+                            </div>
+                            <div className="flex items-center justify-between text-slate-400">
+                              <span>SL & TP</span>
+                              <span className="text-slate-200 font-mono">Dynamic ATR</span>
+                            </div>
+                            {activeAutoAiTicketBot?.last_signal && (
+                              <div className="pt-1.5 border-t border-slate-800/80 text-[11px] text-slate-400 truncate">
+                                Last: {activeAutoAiTicketBot.last_signal}
+                              </div>
+                            )}
+                          </div>
+
+                          {ticketMsg && (
+                            <div
+                              className={`p-2.5 rounded-lg text-xs border ${
+                                ticketMsg.type === 'ok'
+                                  ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+                                  : 'bg-rose-950/50 border-rose-800 text-rose-200'
+                              }`}
+                            >
+                              {ticketMsg.text}
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={ticketLoading}
+                            onClick={handleToggleAutoAiTicket}
+                            className={`w-full py-3 rounded-xl text-white text-sm font-semibold transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2 ${
+                              activeAutoAiTicketBot?.is_enabled === 1
+                                ? 'bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600'
+                                : 'bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500'
+                            }`}
                           >
-                            {strategies.map((s) => (
-                              <option key={s.id} value={s.id}>
-                                {s.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                            {activeAutoAiTicketBot?.is_enabled === 1 ? (
+                              <Square className="w-4 h-4" />
+                            ) : (
+                              <Play className="w-4 h-4" />
+                            )}
+                            <span>
+                              {!isSubscribed
+                                ? 'Unlock Subscription to Trade'
+                                : accounts.length === 0
+                                  ? 'Connect MT5 Account First'
+                                  : ticketLoading
+                                    ? 'Updating AI Engine...'
+                                    : activeAutoAiTicketBot?.is_enabled === 1
+                                      ? `Stop Auto AI (${autoAiGlobal ? 'All Symbols' : selectedSymbol})`
+                                      : `Run Auto AI (${autoAiGlobal ? 'All Symbols' : selectedSymbol})`}
+                            </span>
+                          </button>
+                        </>
                       )}
-
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">
-                            {ticketMode === 'manual' ? 'Lots' : 'Risk %'}
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0.01"
-                            value={ticketMode === 'manual' ? ticketVolume : ticketRisk}
-                            onChange={(e) =>
-                              ticketMode === 'manual' ? setTicketVolume(e.target.value) : setTicketRisk(e.target.value)
-                            }
-                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">SL Pips</label>
-                          <input
-                            type="number"
-                            min="5"
-                            value={ticketSl}
-                            onChange={(e) => setTicketSl(e.target.value)}
-                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">TP Pips</label>
-                          <input
-                            type="number"
-                            min="10"
-                            value={ticketTp}
-                            onChange={(e) => setTicketTp(e.target.value)}
-                            className="w-full bg-[#0B0F17] border border-slate-800 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-white"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between text-xs text-slate-400 pt-1">
-                        <span>Risk-Reward Discipline</span>
-                        <span className="font-mono text-emerald-400">
-                          1 : {(Number(ticketTp || 75) / Math.max(1, Number(ticketSl || 35))).toFixed(2)}
-                        </span>
-                      </div>
-
-                      {ticketMsg && (
-                        <div
-                          className={`p-2.5 rounded-lg text-xs border ${
-                            ticketMsg.type === 'ok'
-                              ? 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
-                              : 'bg-rose-950/50 border-rose-800 text-rose-200'
-                          }`}
-                        >
-                          {ticketMsg.text}
-                        </div>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={ticketLoading}
-                        className="w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-white text-sm font-semibold transition-all cursor-pointer disabled:opacity-50"
-                      >
-                        {!isSubscribed
-                          ? 'Unlock Subscription to Trade'
-                          : accounts.length === 0
-                            ? 'Connect MT5 Account First'
-                            : ticketLoading
-                              ? 'Routing to MT5...'
-                              : ticketMode === 'manual'
-                                ? `Execute ${ticketSide} ${selectedSymbol}`
-                                : `Run Bot on ${selectedSymbol}`}
-                      </button>
-                    </form>
+                    </div>
                   </div>
                 </div>
 

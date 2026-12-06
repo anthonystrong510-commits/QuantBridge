@@ -3,6 +3,11 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
   signOut as fbSignOut,
   onAuthStateChanged,
   type User as FirebaseUser,
@@ -17,6 +22,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import type { UserProfile } from './types';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -82,12 +88,101 @@ async function testConnection(): Promise<void> {
 }
 void testConnection();
 
-export async function signInWithFirebaseGoogle(): Promise<{ user: FirebaseUser; idToken: string }> {
+function mapFirebaseAuthError(err: unknown): Error {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return new Error(
+      `Domain "${host}" is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.`
+    );
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return new Error('Google sign-in popup was closed before completing.');
+  }
+  if (err instanceof Error) return err;
+  return new Error('Firebase authentication failed.');
+}
+
+export async function signInWithFirebaseGoogle(): Promise<
+  { user: FirebaseUser; idToken: string; redirected?: false } | { redirected: true }
+> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, provider);
-  const idToken = await cred.user.getIdToken();
-  return { user: cred.user, idToken };
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    const idToken = await cred.user.getIdToken();
+    return { user: cred.user, idToken, redirected: false };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+      await signInWithRedirect(auth, provider);
+      return { redirected: true };
+    }
+    throw mapFirebaseAuthError(err);
+  }
+}
+
+export async function consumeFirebaseRedirectResult(): Promise<{ user: FirebaseUser; idToken: string } | null> {
+  try {
+    const cred = await getRedirectResult(auth);
+    if (!cred?.user) return null;
+    const idToken = await cred.user.getIdToken();
+    return { user: cred.user, idToken };
+  } catch {
+    return null;
+  }
+}
+
+export async function signInWithFirebaseEmail(
+  email: string,
+  password: string
+): Promise<{ user: FirebaseUser; idToken: string }> {
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+    const idToken = await cred.user.getIdToken();
+    return { user: cred.user, idToken };
+  } catch (err) {
+    throw mapFirebaseAuthError(err);
+  }
+}
+
+export async function registerWithFirebaseEmail(
+  name: string,
+  email: string,
+  password: string
+): Promise<{ user: FirebaseUser; idToken: string }> {
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+    if (name.trim()) {
+      await updateProfile(cred.user, { displayName: name.trim() }).catch(() => undefined);
+    }
+    const idToken = await cred.user.getIdToken(true);
+    return { user: cred.user, idToken };
+  } catch (err) {
+    throw mapFirebaseAuthError(err);
+  }
+}
+
+export function waitForInitialFirebaseUser(timeoutMs = 2500): Promise<FirebaseUser | null> {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        unsub();
+        resolve(auth.currentUser);
+      }
+    }, timeoutMs);
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(fbUser);
+      }
+    });
+  });
 }
 
 export async function firebaseSignOut(): Promise<void> {
@@ -108,6 +203,55 @@ const VALID_ID_RE = /^[a-zA-Z0-9_-]+$/;
 function clampId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return VALID_ID_RE.test(cleaned) ? cleaned : 'default_id';
+}
+
+export async function buildUserProfileFromFirebase(fbUser: FirebaseUser): Promise<UserProfile> {
+  const email = (fbUser.email || '').toLowerCase();
+  const isOwnerAdmin = email === 'muokltd@gmail.com';
+  const uid = clampId(fbUser.uid);
+
+  let role: 'admin' | 'trader' = isOwnerAdmin ? 'admin' : 'trader';
+  let subscriptionStatus: 'active' | 'pending_payment' | 'expired' = isOwnerAdmin ? 'active' : 'pending_payment';
+  let autoRenew = 1;
+
+  if (fbUser.emailVerified) {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (snap.exists()) {
+        const data = snap.data() as {
+          role?: string;
+          subscriptionStatus?: string;
+          autoRenew?: boolean;
+        };
+        if (data.role === 'admin') role = 'admin';
+        if (
+          data.subscriptionStatus === 'active' ||
+          data.subscriptionStatus === 'pending_payment' ||
+          data.subscriptionStatus === 'expired'
+        ) {
+          subscriptionStatus = data.subscriptionStatus;
+        }
+        if (typeof data.autoRenew === 'boolean') autoRenew = data.autoRenew ? 1 : 0;
+      }
+    } catch {
+      // ignore Firestore read error
+    }
+  }
+
+  return {
+    id: uid,
+    email,
+    name: fbUser.displayName || email.split('@')[0] || 'Trader',
+    role,
+    auth_provider: fbUser.providerData?.[0]?.providerId === 'google.com' ? 'google' : 'firebase',
+    avatar_url: fbUser.photoURL || null,
+    subscription_status: role === 'admin' ? 'active' : subscriptionStatus,
+    subscription_tier_id: null,
+    subscription_expires_at: null,
+    auto_renew: autoRenew,
+    is_suspended: 0,
+    created_at: fbUser.metadata?.creationTime || new Date().toISOString(),
+  };
 }
 
 export async function syncFirebaseUserDocs(fbUser: FirebaseUser): Promise<void> {

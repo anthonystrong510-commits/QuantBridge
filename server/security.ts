@@ -1,6 +1,11 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import type { Request, Response, NextFunction } from 'express';
-import { db } from './db';
+import { getApp, getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import { db, createNotification, logAudit } from './db';
 
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const CREDENTIAL_KEY = crypto
@@ -9,6 +14,81 @@ const CREDENTIAL_KEY = crypto
   .digest();
 
 export const SESSION_COOKIE_NAME = 'qb_session';
+
+function resolveFirebaseProjectId(): string | null {
+  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'firebase-applet-config.json'),
+  ];
+  for (const cfgPath of candidates) {
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+        if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
+          return parsed.projectId;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  return null;
+}
+
+export async function verifyFirebaseIdTokenAndResolveUser(
+  idToken: string,
+  requireVerifiedEmail = false
+): Promise<AuthUser> {
+  const projectId = resolveFirebaseProjectId();
+  if (!projectId) {
+    throw new Error('Firebase project configuration not found on server.');
+  }
+  const adminApp = getApps().length ? getApp() : initAdminApp({ projectId });
+  const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
+  if (!decoded.email) {
+    throw new Error('Firebase account must provide an email address.');
+  }
+  if (requireVerifiedEmail && decoded.email_verified !== true) {
+    throw new Error('Verified email required.');
+  }
+
+  const cleanEmail = decoded.email.toLowerCase();
+  let existing = db.prepare(`SELECT id, role, is_suspended FROM users WHERE email = ?`).get(cleanEmail) as
+    | { id: string; role: string; is_suspended: number }
+    | undefined;
+
+  if (!existing) {
+    const id = `usr_${crypto.randomUUID()}`;
+    const adminCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
+    const role = adminCount === 0 || cleanEmail === 'muokltd@gmail.com' ? 'admin' : 'trader';
+    const subStatus = role === 'admin' ? 'active' : 'pending_payment';
+    const displayName = (decoded.name as string | undefined) || cleanEmail.split('@')[0];
+    const provider = decoded.firebase?.sign_in_provider === 'google.com' ? 'google' : 'firebase';
+
+    db.prepare(
+      `INSERT INTO users (id, email, name, role, auth_provider, avatar_url, subscription_status, auto_renew, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    ).run(id, cleanEmail, displayName, role, provider, decoded.picture || null, subStatus, new Date().toISOString());
+
+    createNotification(
+      id,
+      'security',
+      'Firebase Account Connected',
+      `Authenticated via Firebase (${cleanEmail}).`
+    );
+    logAudit(id, 'FIREBASE_AUTH_REGISTER', 'user', id, `Authenticated via Firebase (${cleanEmail})`);
+    existing = { id, role, is_suspended: 0 };
+  } else if (existing.is_suspended) {
+    throw new Error('This account is currently suspended.');
+  }
+
+  const user = loadUserById(existing.id);
+  if (!user) {
+    throw new Error('Failed to load authenticated user.');
+  }
+  return user;
+}
 
 export interface AuthUser {
   id: string;
@@ -169,15 +249,20 @@ export function loadUserById(userId: string): AuthUser | null {
   return user;
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  // CSRF origin guard when relying on cookies for mutating calls
-  if (!req.headers.authorization && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  // CSRF origin guard when relying on cookies for mutating calls without Bearer/Firebase token
+  if (!req.headers.authorization && !req.headers['x-firebase-token'] && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     const origin = req.headers.origin;
     const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
     if (origin && host) {
       try {
-        const originHost = new URL(origin).host;
-        if (originHost !== host) {
+        const originUrl = new URL(origin);
+        const originHost = originUrl.host;
+        const isTrustedOrigin =
+          originHost === host ||
+          (req.headers['x-requested-with'] === 'QuantBridgeSPA' &&
+            (originUrl.hostname.endsWith('.vercel.app') || originUrl.hostname.endsWith('.run.app')));
+        if (!isTrustedOrigin) {
           res.status(403).json({ error: 'Cross-origin mutation blocked' });
           return;
         }
@@ -189,26 +274,37 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   }
 
   const token = extractTokenFromRequest(req);
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
+  if (token) {
+    const decoded = verifySessionToken(token);
+    if (decoded) {
+      const user = loadUserById(decoded.uid);
+      if (user) {
+        if (user.is_suspended) {
+          res.status(403).json({ error: 'Account suspended by administrator' });
+          return;
+        }
+        req.user = user;
+        next();
+        return;
+      }
+    }
   }
-  const decoded = verifySessionToken(token);
-  if (!decoded) {
-    res.status(401).json({ error: 'Session invalid or expired' });
-    return;
+
+  // Fallback for stateless / serverless restarts (e.g. Vercel): verify cryptographic Firebase ID token
+  const fbHeader = req.headers['x-firebase-token'];
+  const fbToken = typeof fbHeader === 'string' ? fbHeader.trim() : '';
+  if (fbToken) {
+    try {
+      const user = await verifyFirebaseIdTokenAndResolveUser(fbToken, false);
+      req.user = user;
+      next();
+      return;
+    } catch {
+      // fall through to 401
+    }
   }
-  const user = loadUserById(decoded.uid);
-  if (!user) {
-    res.status(401).json({ error: 'Account not found' });
-    return;
-  }
-  if (user.is_suspended) {
-    res.status(403).json({ error: 'Account suspended by administrator' });
-    return;
-  }
-  req.user = user;
-  next();
+
+  res.status(401).json({ error: token ? 'Session invalid or expired' : 'Authentication required' });
 }
 
 export function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {

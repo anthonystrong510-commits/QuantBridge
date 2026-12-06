@@ -33,12 +33,21 @@ const SYMBOL_CATALOG: Array<{
   { symbol: 'ETHUSDT', name: 'Ethereum / Tether', assetClass: 'Crypto', digits: 2, basePrice: 3420, spreadBps: 2.0, binanceStream: 'ethusdt' },
   { symbol: 'SOLUSDT', name: 'Solana / Tether', assetClass: 'Crypto', digits: 2, basePrice: 218.5, spreadBps: 3.0, binanceStream: 'solusdt' },
   { symbol: 'XRPUSDT', name: 'Ripple / Tether', assetClass: 'Crypto', digits: 4, basePrice: 2.38, spreadBps: 4.0, binanceStream: 'xrpusdt' },
+  { symbol: 'BNBUSDT', name: 'BNB / Tether', assetClass: 'Crypto', digits: 2, basePrice: 685.4, spreadBps: 2.5, binanceStream: 'bnbusdt' },
   { symbol: 'EURUSD', name: 'Euro / US Dollar', assetClass: 'Forex', digits: 5, basePrice: 1.0562, spreadBps: 0.9 },
   { symbol: 'GBPUSD', name: 'British Pound / USD', assetClass: 'Forex', digits: 5, basePrice: 1.2735, spreadBps: 1.2 },
   { symbol: 'USDJPY', name: 'US Dollar / Yen', assetClass: 'Forex', digits: 3, basePrice: 150.15, spreadBps: 1.1 },
+  { symbol: 'USDCHF', name: 'US Dollar / Swiss Franc', assetClass: 'Forex', digits: 5, basePrice: 0.8812, spreadBps: 1.3 },
+  { symbol: 'AUDUSD', name: 'Australian Dollar / USD', assetClass: 'Forex', digits: 5, basePrice: 0.6425, spreadBps: 1.4 },
+  { symbol: 'USDCAD', name: 'US Dollar / Canadian Dollar', assetClass: 'Forex', digits: 5, basePrice: 1.4085, spreadBps: 1.4 },
+  { symbol: 'EURGBP', name: 'Euro / British Pound', assetClass: 'Forex', digits: 5, basePrice: 0.8294, spreadBps: 1.5 },
+  { symbol: 'EURJPY', name: 'Euro / Japanese Yen', assetClass: 'Forex', digits: 3, basePrice: 158.59, spreadBps: 1.6 },
+  { symbol: 'GBPJPY', name: 'British Pound / Yen', assetClass: 'Forex', digits: 3, basePrice: 191.22, spreadBps: 2.1 },
   { symbol: 'XAUUSD', name: 'Gold Spot / USD', assetClass: 'Metals', digits: 2, basePrice: 2645.4, spreadBps: 2.5 },
+  { symbol: 'XAGUSD', name: 'Silver Spot / USD', assetClass: 'Metals', digits: 3, basePrice: 31.42, spreadBps: 3.5 },
   { symbol: 'US100', name: 'Nasdaq 100 CFD', assetClass: 'Indices', digits: 2, basePrice: 21420.0, spreadBps: 2.0 },
   { symbol: 'SPX500', name: 'S&P 500 CFD', assetClass: 'Indices', digits: 2, basePrice: 6085.5, spreadBps: 1.8 },
+  { symbol: 'US30', name: 'Dow Jones 30 CFD', assetClass: 'Indices', digits: 2, basePrice: 44650.0, spreadBps: 2.2 },
 ];
 
 class MarketFeedService {
@@ -81,7 +90,7 @@ class MarketFeedService {
         bid: Number((p - halfSpread).toFixed(item.digits)),
         ask: Number((p + halfSpread).toFixed(item.digits)),
         price: p,
-        change24hPct: Number(((Math.random() - 0.42) * 3.8).toFixed(2)),
+        change24hPct: Number(((Math.random() - 0.42) * 2.8).toFixed(2)),
         high24h: Number((p * 1.018).toFixed(item.digits)),
         low24h: Number((p * 0.982).toFixed(item.digits)),
         spreadPips: Number((item.spreadBps * 0.8).toFixed(1)),
@@ -97,7 +106,6 @@ class MarketFeedService {
     this.connectBinanceStream();
     this.fetchRealSpotBaselines();
     this.fxInterval = setInterval(() => this.fetchRealSpotBaselines(), 30_000);
-    // High-frequency tick broadcaster & candle builder every 1.2s
     this.pulseInterval = setInterval(() => this.pulseMarketTicks(), 1200);
   }
 
@@ -128,7 +136,12 @@ class MarketFeedService {
   }
 
   public getAvailableSymbols(): Array<{ symbol: string; name: string; assetClass: string; digits: number }> {
-    return SYMBOL_CATALOG.map(({ symbol, name, assetClass, digits }) => ({ symbol, name, assetClass, digits }));
+    return Array.from(this.ticks.values()).map(({ symbol, name, assetClass, digits }) => ({
+      symbol,
+      name,
+      assetClass,
+      digits,
+    }));
   }
 
   private connectBinanceStream(): void {
@@ -191,26 +204,34 @@ class MarketFeedService {
   private async fetchRealSpotBaselines(): Promise<void> {
     // 1. Fetch live Forex rates from Frankfurter (ECB real FX reference)
     try {
-      const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=EUR,GBP,JPY', {
+      const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=EUR,GBP,JPY,CHF,AUD,CAD', {
         signal: AbortSignal.timeout(5000),
       });
       if (res.ok) {
         const data = (await res.json()) as { rates?: Record<string, number> };
-        if (data.rates) {
-          if (data.rates.EUR) this.updateSpotSymbol('EURUSD', 1 / data.rates.EUR, 'Frankfurter ECB Live');
-          if (data.rates.GBP) this.updateSpotSymbol('GBPUSD', 1 / data.rates.GBP, 'Frankfurter ECB Live');
-          if (data.rates.JPY) this.updateSpotSymbol('USDJPY', data.rates.JPY, 'Frankfurter ECB Live');
+        const r = data.rates;
+        if (r) {
+          if (r.EUR) this.updateSpotSymbol('EURUSD', 1 / r.EUR, 'Frankfurter ECB Live');
+          if (r.GBP) this.updateSpotSymbol('GBPUSD', 1 / r.GBP, 'Frankfurter ECB Live');
+          if (r.JPY) this.updateSpotSymbol('USDJPY', r.JPY, 'Frankfurter ECB Live');
+          if (r.CHF) this.updateSpotSymbol('USDCHF', r.CHF, 'Frankfurter ECB Live');
+          if (r.AUD) this.updateSpotSymbol('AUDUSD', 1 / r.AUD, 'Frankfurter ECB Live');
+          if (r.CAD) this.updateSpotSymbol('USDCAD', r.CAD, 'Frankfurter ECB Live');
+          if (r.EUR && r.GBP) this.updateSpotSymbol('EURGBP', r.GBP / r.EUR, 'Frankfurter ECB Live');
+          if (r.EUR && r.JPY) this.updateSpotSymbol('EURJPY', r.JPY / r.EUR, 'Frankfurter ECB Live');
+          if (r.GBP && r.JPY) this.updateSpotSymbol('GBPJPY', r.JPY / r.GBP, 'Frankfurter ECB Live');
         }
       }
     } catch {
       // Keep running with current spot baseline
     }
 
-    // 2. Fetch live Crypto backup via Binance REST if WS blocked
+    // 2. Fetch live Crypto backup via Binance REST
     try {
-      const res = await fetch('https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT"]', {
-        signal: AbortSignal.timeout(5000),
-      });
+      const res = await fetch(
+        'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]',
+        { signal: AbortSignal.timeout(5000) }
+      );
       if (res.ok) {
         const items = (await res.json()) as Array<{
           symbol: string;
@@ -243,18 +264,23 @@ class MarketFeedService {
       // Keep running smoothly
     }
 
-    // 3. Fetch Gold & Nasdaq/SP500 live quotes via Yahoo Finance chart endpoint
+    // 3. Fetch Metals & Indices live quotes via Yahoo Finance chart endpoint
     const yahooMap: Array<{ yahoo: string; symbol: string }> = [
       { yahoo: 'GC=F', symbol: 'XAUUSD' },
+      { yahoo: 'SI=F', symbol: 'XAGUSD' },
       { yahoo: '^NDX', symbol: 'US100' },
       { yahoo: '^GSPC', symbol: 'SPX500' },
+      { yahoo: '^DJI', symbol: 'US30' },
     ];
     for (const pair of yahooMap) {
       try {
-        const res = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(pair.yahoo)}?interval=1m&range=1d`, {
-          signal: AbortSignal.timeout(4500),
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-        });
+        const res = await fetch(
+          `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(pair.yahoo)}?interval=1m&range=1d`,
+          {
+            signal: AbortSignal.timeout(4500),
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+          }
+        );
         if (res.ok) {
           const json = (await res.json()) as {
             chart?: { result?: Array<{ meta?: { regularMarketPrice?: number; chartPreviousClose?: number } }> };
@@ -293,7 +319,6 @@ class MarketFeedService {
   }
 
   private pulseMarketTicks(): void {
-    // Apply realistic inter-quote liquidity micro-spread updates for non-WS symbols and broadcast all live ticks
     for (const catalog of SYMBOL_CATALOG) {
       const existing = this.ticks.get(catalog.symbol);
       if (!existing) continue;

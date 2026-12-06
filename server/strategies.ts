@@ -19,6 +19,16 @@ export interface StrategyMetadata {
 
 export const TRADING_STRATEGIES: StrategyMetadata[] = [
   {
+    id: 'auto_ai',
+    name: 'Autonomous AI (Best-Algorithm)',
+    sourceFramework: 'claude-trading-skills + Freqtrade/Jesse/HFT',
+    category: 'Multi-Indicator',
+    description:
+      'Autonomously selects the highest-conviction algorithm per market regime and independently computes risk-adjusted lot size, ATR Stop Loss, and Take Profit.',
+    recommendedTimeframe: 'Adaptive',
+    minRiskReward: 1.8,
+  },
+  {
     id: 'vcp_breakout',
     name: 'VCP Volatility Contraction Breakout',
     sourceFramework: 'tradermonty/claude-trading-skills',
