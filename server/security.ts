@@ -7,7 +7,25 @@ import { getApp, getApps, initializeApp as initAdminApp } from 'firebase-admin/a
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { db, createNotification, logAudit } from './db';
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  (process.env.VERCEL === '1'
+    ? crypto
+        .createHash('sha256')
+        .update(
+          [
+            process.env.CREDENTIAL_ENCRYPTION_KEY,
+            process.env.GEMINI_API_KEY,
+            process.env.VERCEL_PROJECT_ID,
+            process.env.VERCEL_URL,
+            'quantbridge-mt5',
+          ]
+            .filter(Boolean)
+            .join('|')
+        )
+        .digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
+
 const CREDENTIAL_KEY = crypto
   .createHash('sha256')
   .update(process.env.CREDENTIAL_ENCRYPTION_KEY || SESSION_SECRET)
@@ -33,7 +51,7 @@ function resolveFirebaseProjectId(): string | null {
       }
     }
   }
-  return null;
+  return 'gen-lang-client-0630044990';
 }
 
 export async function verifyFirebaseIdTokenAndResolveUser(
@@ -250,61 +268,67 @@ export function loadUserById(userId: string): AuthUser | null {
 }
 
 export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
-  // CSRF origin guard when relying on cookies for mutating calls without Bearer/Firebase token
-  if (!req.headers.authorization && !req.headers['x-firebase-token'] && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-    const origin = req.headers.origin;
-    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    if (origin && host) {
-      try {
-        const originUrl = new URL(origin);
-        const originHost = originUrl.host;
-        const isTrustedOrigin =
-          originHost === host ||
-          (req.headers['x-requested-with'] === 'QuantBridgeSPA' &&
-            (originUrl.hostname.endsWith('.vercel.app') || originUrl.hostname.endsWith('.run.app')));
-        if (!isTrustedOrigin) {
-          res.status(403).json({ error: 'Cross-origin mutation blocked' });
+  try {
+    // CSRF origin guard when relying on cookies for mutating calls without Bearer/Firebase token
+    if (!req.headers.authorization && !req.headers['x-firebase-token'] && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const origin = req.headers.origin;
+      const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+      if (origin && host) {
+        try {
+          const originUrl = new URL(origin);
+          const originHost = originUrl.host;
+          const isTrustedOrigin =
+            originHost === host ||
+            (req.headers['x-requested-with'] === 'QuantBridgeSPA' &&
+              (originUrl.hostname.endsWith('.vercel.app') || originUrl.hostname.endsWith('.run.app')));
+          if (!isTrustedOrigin) {
+            res.status(403).json({ error: 'Cross-origin mutation blocked' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: 'Invalid origin header' });
           return;
         }
-      } catch {
-        res.status(403).json({ error: 'Invalid origin header' });
-        return;
       }
     }
-  }
 
-  const token = extractTokenFromRequest(req);
-  if (token) {
-    const decoded = verifySessionToken(token);
-    if (decoded) {
-      const user = loadUserById(decoded.uid);
-      if (user) {
-        if (user.is_suspended) {
-          res.status(403).json({ error: 'Account suspended by administrator' });
+    const token = extractTokenFromRequest(req);
+    if (token) {
+      const decoded = verifySessionToken(token);
+      if (decoded) {
+        const user = loadUserById(decoded.uid);
+        if (user) {
+          if (user.is_suspended) {
+            res.status(403).json({ error: 'Account suspended by administrator' });
+            return;
+          }
+          req.user = user;
+          next();
           return;
         }
+      }
+    }
+
+    // Fallback for stateless / serverless restarts (e.g. Vercel): verify cryptographic Firebase ID token
+    const fbHeader = req.headers['x-firebase-token'];
+    const fbToken = typeof fbHeader === 'string' ? fbHeader.trim() : '';
+    if (fbToken) {
+      try {
+        const user = await verifyFirebaseIdTokenAndResolveUser(fbToken, false);
         req.user = user;
         next();
         return;
+      } catch {
+        // fall through to 401
       }
     }
-  }
 
-  // Fallback for stateless / serverless restarts (e.g. Vercel): verify cryptographic Firebase ID token
-  const fbHeader = req.headers['x-firebase-token'];
-  const fbToken = typeof fbHeader === 'string' ? fbHeader.trim() : '';
-  if (fbToken) {
-    try {
-      const user = await verifyFirebaseIdTokenAndResolveUser(fbToken, false);
-      req.user = user;
-      next();
-      return;
-    } catch {
-      // fall through to 401
+    res.status(401).json({ error: token ? 'Session invalid or expired' : 'Authentication required' });
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Authentication required' });
     }
   }
-
-  res.status(401).json({ error: token ? 'Session invalid or expired' : 'Authentication required' });
 }
 
 export function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {

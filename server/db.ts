@@ -1,8 +1,23 @@
-import Database from 'better-sqlite3';
+import { createRequire } from 'module';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+
+const nodeRequire = createRequire(import.meta.url);
+
+export interface SqliteStatementLike {
+  run: (...params: unknown[]) => unknown;
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+}
+
+export interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  pragma: (pragmaSql: string) => unknown;
+  prepare: (sql: string) => SqliteStatementLike;
+  transaction: <T extends (...args: never[]) => unknown>(fn: T) => T;
+}
 
 function resolveDataDir(): string {
   if (process.env.VERCEL === '1') {
@@ -28,15 +43,101 @@ function resolveDataDir(): string {
   }
 }
 
-const dataDir = resolveDataDir();
-const dbPath = path.join(dataDir, 'quantbridge.sqlite');
-export const db = new Database(dbPath);
+function normalizeRow(row: unknown): unknown {
+  if (!row || typeof row !== 'object') return row;
+  return { ...(row as Record<string, unknown>) };
+}
+
+function createBuiltinNodeSqliteAdapter(dbFilePath: string): SqliteDatabaseLike {
+  const { DatabaseSync } = nodeRequire('node:sqlite') as {
+    DatabaseSync: new (path: string) => {
+      exec: (sql: string) => void;
+      prepare: (sql: string) => {
+        run: (...params: unknown[]) => unknown;
+        get: (...params: unknown[]) => unknown;
+        all: (...params: unknown[]) => unknown[];
+      };
+    };
+  };
+  const raw = new DatabaseSync(dbFilePath);
+
+  return {
+    exec(sql: string) {
+      raw.exec(sql);
+    },
+    pragma(pragmaSql: string) {
+      try {
+        raw.exec(`PRAGMA ${pragmaSql}`);
+      } catch {
+        // ignore unsupported pragma on serverless tmp
+      }
+      return undefined;
+    },
+    prepare(sql: string) {
+      const stmt = raw.prepare(sql);
+      return {
+        run(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          return stmt.run(...clean);
+        },
+        get(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          return normalizeRow(stmt.get(...clean));
+        },
+        all(...params: unknown[]) {
+          const clean = params.map((p) => (p === undefined ? null : p));
+          return stmt.all(...clean).map(normalizeRow);
+        },
+      };
+    },
+    transaction<T extends (...args: never[]) => unknown>(fn: T): T {
+      return ((...args: Parameters<T>) => {
+        raw.exec('BEGIN IMMEDIATE');
+        try {
+          const result = fn(...args);
+          raw.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try {
+            raw.exec('ROLLBACK');
+          } catch {
+            // ignore rollback errors
+          }
+          throw err;
+        }
+      }) as T;
+    },
+  };
+}
+
+function openResilientDatabase(): SqliteDatabaseLike {
+  const dataDir = resolveDataDir();
+  const dbPath = path.join(dataDir, 'quantbridge.sqlite');
+
+  // On Vercel serverless, prefer node:sqlite when native better-sqlite3 binary is unavailable
+  try {
+    const BetterSqlite3 = nodeRequire('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
+    return new BetterSqlite3(dbPath);
+  } catch {
+    try {
+      return createBuiltinNodeSqliteAdapter(dbPath);
+    } catch {
+      return createBuiltinNodeSqliteAdapter(':memory:');
+    }
+  }
+}
+
+export const db: SqliteDatabaseLike = openResilientDatabase();
 
 // High-performance concurrency settings for low-latency trading feedback
-db.pragma('journal_mode = WAL');
-db.pragma('synchronous = NORMAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
+try {
+  db.pragma('journal_mode = WAL');
+  db.pragma('synchronous = NORMAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+} catch {
+  // Continue gracefully if pragma is restricted
+}
 
 // Non-blocking async queue wrapper so DB operations serialize safely and yield to the event loop
 let dbQueue: Promise<unknown> = Promise.resolve();

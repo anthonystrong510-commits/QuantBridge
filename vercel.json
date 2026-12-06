@@ -10,6 +10,12 @@
       ]
     }
   ],
+  "functions": {
+    "api/index.ts": {
+      "maxDuration": 30,
+      "includeFiles": "{server/**,firebase-applet-config.json}"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",

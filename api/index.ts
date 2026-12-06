@@ -1,9 +1,9 @@
-import 'dotenv/config';
 import express from 'express';
 import { initDatabase } from '../server/db';
 import { registerApiRoutes } from '../server/routes';
 
 let initialized = false;
+let initError: string | null = null;
 const app = express();
 app.set('trust proxy', true);
 app.use(express.json({ limit: '1mb' }));
@@ -42,15 +42,34 @@ app.use((req, res, next) => {
   next();
 });
 
-function ensureInit() {
-  if (!initialized) {
+function ensureInit(): void {
+  if (initialized) return;
+  try {
     initDatabase();
     registerApiRoutes(app, () => undefined);
+    app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      const message = err instanceof Error ? err.message : 'Internal server error';
+      if (!res.headersSent) {
+        res.status(500).json({ error: message });
+      }
+    });
     initialized = true;
+    initError = null;
+  } catch (err) {
+    initError = err instanceof Error ? err.message : String(err);
+    throw err;
   }
 }
 
 export default function handler(req: express.Request, res: express.Response) {
-  ensureInit();
-  return app(req, res);
+  try {
+    ensureInit();
+    return app(req, res);
+  } catch (err) {
+    const msg = initError || (err instanceof Error ? err.message : 'Server initialization failed.');
+    if (!res.headersSent) {
+      res.status(500).json({ error: msg });
+    }
+    return undefined;
+  }
 }

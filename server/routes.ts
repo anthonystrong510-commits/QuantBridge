@@ -333,36 +333,48 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   // ---------------- MARKET DATA & STRATEGIES ----------------
 
   app.get('/api/market/ticks', requireAuth, async (_req, res) => {
-    await marketFeed.refreshIfStale();
-    res.json({
-      ticks: marketFeed.getAllTicks(),
-      symbols: marketFeed.getAvailableSymbols(),
-      strategies: TRADING_STRATEGIES,
-    });
+    try {
+      await marketFeed.refreshIfStale();
+      res.json({
+        ticks: marketFeed.getAllTicks(),
+        symbols: marketFeed.getAvailableSymbols(),
+        strategies: TRADING_STRATEGIES,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load market ticks.' });
+    }
   });
 
   app.get('/api/market/candles/:symbol', requireAuth, async (req, res) => {
-    await marketFeed.refreshIfStale();
-    const symbol = String(req.params.symbol || 'BTCUSDT').toUpperCase();
-    res.json({
-      symbol,
-      candles: marketFeed.getCandles(symbol),
-      tick: marketFeed.getTick(symbol) || null,
-    });
+    try {
+      await marketFeed.refreshIfStale();
+      const symbol = String(req.params.symbol || 'BTCUSDT').toUpperCase();
+      res.json({
+        symbol,
+        candles: marketFeed.getCandles(symbol),
+        tick: marketFeed.getTick(symbol) || null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load candles.' });
+    }
   });
 
   // ---------------- MT5 BROKER ACCOUNTS & WALLET DELEGATION ----------------
 
   app.get('/api/mt5/accounts', requireAuth, async (req: AuthedRequest, res) => {
-    await marketFeed.refreshIfStale();
-    await mt5Engine.reconcileNow();
-    const rows = db
-      .prepare(
-        `SELECT id, user_id, broker_name, server, login, bridge_mode, metaapi_account_id, balance, equity, margin, free_margin, leverage, currency, connection_status, admin_managed_granted, admin_granted_at, symbols_json, last_sync_at, created_at
-         FROM mt5_accounts WHERE user_id = ? ORDER BY created_at DESC`
-      )
-      .all(req.user!.id);
-    res.json({ accounts: rows });
+    try {
+      await marketFeed.refreshIfStale();
+      await mt5Engine.reconcileNow();
+      const rows = db
+        .prepare(
+          `SELECT id, user_id, broker_name, server, login, bridge_mode, metaapi_account_id, balance, equity, margin, free_margin, leverage, currency, connection_status, admin_managed_granted, admin_granted_at, symbols_json, last_sync_at, created_at
+           FROM mt5_accounts WHERE user_id = ? ORDER BY created_at DESC`
+        )
+        .all(req.user!.id);
+      res.json({ accounts: rows });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load MT5 accounts.' });
+    }
   });
 
   app.post('/api/mt5/connect', requireAuth, async (req: AuthedRequest, res) => {
@@ -470,12 +482,16 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   // ---------------- TRADES & BOTS ----------------
 
   app.get('/api/trades', requireAuth, async (req: AuthedRequest, res) => {
-    await marketFeed.refreshIfStale();
-    await mt5Engine.reconcileNow();
-    const rows = db
-      .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 150`)
-      .all(req.user!.id);
-    res.json({ trades: rows });
+    try {
+      await marketFeed.refreshIfStale();
+      await mt5Engine.reconcileNow();
+      const rows = db
+        .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 150`)
+        .all(req.user!.id);
+      res.json({ trades: rows });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load trades.' });
+    }
   });
 
   app.post('/api/trades/execute', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
@@ -781,51 +797,59 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   });
 
   app.post('/api/bots/:id/toggle', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
-    const bot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(req.params.id) as
-      | { id: string; user_id: string; mt5_account_id: string; symbol: string; is_enabled: number }
-      | undefined;
-    if (!bot) {
-      res.status(404).json({ error: 'Bot not found.' });
-      return;
+    try {
+      const bot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(req.params.id) as
+        | { id: string; user_id: string; mt5_account_id: string; symbol: string; is_enabled: number }
+        | undefined;
+      if (!bot) {
+        res.status(404).json({ error: 'Bot not found.' });
+        return;
+      }
+      const acc = db.prepare(`SELECT admin_managed_granted FROM mt5_accounts WHERE id = ?`).get(bot.mt5_account_id) as
+        | { admin_managed_granted: number }
+        | undefined;
+      if (bot.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc?.admin_managed_granted === 1)) {
+        res.status(403).json({ error: 'Unauthorized.' });
+        return;
+      }
+      const next = bot.is_enabled === 1 ? 0 : 1;
+      await enqueueDb(() => {
+        db.prepare(`UPDATE bot_configs SET is_enabled = ? WHERE id = ?`).run(next, bot.id);
+        const notif = createNotification(
+          bot.user_id,
+          'trade',
+          `Bot ${next ? 'Activated' : 'Paused'}: ${bot.symbol === '*' ? 'Global Mode' : bot.symbol}`,
+          `Automated execution is now ${next ? 'running' : 'paused'}.`
+        );
+        emitToUser(bot.user_id, 'notification', notif);
+      });
+      let tradesOpened = 0;
+      if (next === 1) {
+        await marketFeed.refreshIfStale();
+        tradesOpened = await mt5Engine.evaluateActiveBots(bot.mt5_account_id);
+      }
+      res.json({ is_enabled: next, tradesOpened });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to toggle bot.' });
     }
-    const acc = db.prepare(`SELECT admin_managed_granted FROM mt5_accounts WHERE id = ?`).get(bot.mt5_account_id) as
-      | { admin_managed_granted: number }
-      | undefined;
-    if (bot.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc?.admin_managed_granted === 1)) {
-      res.status(403).json({ error: 'Unauthorized.' });
-      return;
-    }
-    const next = bot.is_enabled === 1 ? 0 : 1;
-    await enqueueDb(() => {
-      db.prepare(`UPDATE bot_configs SET is_enabled = ? WHERE id = ?`).run(next, bot.id);
-      const notif = createNotification(
-        bot.user_id,
-        'trade',
-        `Bot ${next ? 'Activated' : 'Paused'}: ${bot.symbol === '*' ? 'Global Mode' : bot.symbol}`,
-        `Automated execution is now ${next ? 'running' : 'paused'}.`
-      );
-      emitToUser(bot.user_id, 'notification', notif);
-    });
-    let tradesOpened = 0;
-    if (next === 1) {
-      await marketFeed.refreshIfStale();
-      tradesOpened = await mt5Engine.evaluateActiveBots(bot.mt5_account_id);
-    }
-    res.json({ is_enabled: next, tradesOpened });
   });
 
   app.delete('/api/bots/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const bot = db.prepare(`SELECT id, user_id FROM bot_configs WHERE id = ?`).get(req.params.id) as
-      | { id: string; user_id: string }
-      | undefined;
-    if (!bot || (bot.user_id !== req.user!.id && req.user!.role !== 'admin')) {
-      res.status(404).json({ error: 'Bot not found.' });
-      return;
+    try {
+      const bot = db.prepare(`SELECT id, user_id FROM bot_configs WHERE id = ?`).get(req.params.id) as
+        | { id: string; user_id: string }
+        | undefined;
+      if (!bot || (bot.user_id !== req.user!.id && req.user!.role !== 'admin')) {
+        res.status(404).json({ error: 'Bot not found.' });
+        return;
+      }
+      await enqueueDb(() => {
+        db.prepare(`DELETE FROM bot_configs WHERE id = ?`).run(bot.id);
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to delete bot.' });
     }
-    await enqueueDb(() => {
-      db.prepare(`DELETE FROM bot_configs WHERE id = ?`).run(bot.id);
-    });
-    res.json({ ok: true });
   });
 
   // ---------------- HISTORICAL BACKTESTING ----------------
