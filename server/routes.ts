@@ -16,6 +16,7 @@ import {
 } from './security';
 import { marketFeed } from './marketFeed';
 import { mt5Engine, type Mt5AccountRow } from './mt5Bridge';
+import { lookupMt5ServersDirectory } from './mt5Servers';
 import { TRADING_STRATEGIES } from './strategies';
 import { runHistoricalBacktest } from './backtester';
 
@@ -360,6 +361,16 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   });
 
   // ---------------- MT5 BROKER ACCOUNTS & WALLET DELEGATION ----------------
+
+  app.get('/api/mt5/servers', requireAuth, async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const result = await lookupMt5ServersDirectory(q);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load MT5 servers.' });
+    }
+  });
 
   app.get('/api/mt5/accounts', requireAuth, async (req: AuthedRequest, res) => {
     try {
