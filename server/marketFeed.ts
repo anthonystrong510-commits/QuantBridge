@@ -103,21 +103,34 @@ class MarketFeedService {
   }
 
   private lastOnDemandPulse = 0;
+  private lastBaselineFetchAt = 0;
+  private baselineRefreshPromise: Promise<void> | null = null;
 
   public start(): void {
     this.connectBinanceStream();
-    this.fetchRealSpotBaselines();
-    this.fxInterval = setInterval(() => this.fetchRealSpotBaselines(), 30_000);
+    void this.fetchRealSpotBaselines();
+    this.fxInterval = setInterval(() => void this.fetchRealSpotBaselines(), 30_000);
     this.pulseInterval = setInterval(() => this.pulseMarketTicks(), 1200);
   }
 
   public async refreshIfStale(): Promise<void> {
     const now = Date.now();
-    if (now - this.lastOnDemandPulse < 1500) return;
-    this.lastOnDemandPulse = now;
-    if (!this.pulseInterval) {
-      await this.fetchRealSpotBaselines().catch(() => undefined);
-      this.pulseMarketTicks();
+    if (!this.pulseInterval && now - this.lastBaselineFetchAt > 15_000) {
+      if (!this.baselineRefreshPromise) {
+        this.baselineRefreshPromise = this.fetchRealSpotBaselines()
+          .catch(() => undefined)
+          .finally(() => {
+            this.lastBaselineFetchAt = Date.now();
+            this.baselineRefreshPromise = null;
+          });
+      }
+      await this.baselineRefreshPromise;
+    }
+    if (now - this.lastOnDemandPulse >= 1500) {
+      this.lastOnDemandPulse = now;
+      if (!this.pulseInterval) {
+        this.pulseMarketTicks();
+      }
     }
   }
 
@@ -214,69 +227,6 @@ class MarketFeedService {
   }
 
   private async fetchRealSpotBaselines(): Promise<void> {
-    // 1. Fetch live Forex rates from Frankfurter (ECB real FX reference)
-    try {
-      const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=EUR,GBP,JPY,CHF,AUD,CAD', {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { rates?: Record<string, number> };
-        const r = data.rates;
-        if (r) {
-          if (r.EUR) this.updateSpotSymbol('EURUSD', 1 / r.EUR, 'Frankfurter ECB Live');
-          if (r.GBP) this.updateSpotSymbol('GBPUSD', 1 / r.GBP, 'Frankfurter ECB Live');
-          if (r.JPY) this.updateSpotSymbol('USDJPY', r.JPY, 'Frankfurter ECB Live');
-          if (r.CHF) this.updateSpotSymbol('USDCHF', r.CHF, 'Frankfurter ECB Live');
-          if (r.AUD) this.updateSpotSymbol('AUDUSD', 1 / r.AUD, 'Frankfurter ECB Live');
-          if (r.CAD) this.updateSpotSymbol('USDCAD', r.CAD, 'Frankfurter ECB Live');
-          if (r.EUR && r.GBP) this.updateSpotSymbol('EURGBP', r.GBP / r.EUR, 'Frankfurter ECB Live');
-          if (r.EUR && r.JPY) this.updateSpotSymbol('EURJPY', r.JPY / r.EUR, 'Frankfurter ECB Live');
-          if (r.GBP && r.JPY) this.updateSpotSymbol('GBPJPY', r.JPY / r.GBP, 'Frankfurter ECB Live');
-        }
-      }
-    } catch {
-      // Keep running with current spot baseline
-    }
-
-    // 2. Fetch live Crypto backup via Binance REST
-    try {
-      const res = await fetch(
-        'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]',
-        { signal: AbortSignal.timeout(5000) }
-      );
-      if (res.ok) {
-        const items = (await res.json()) as Array<{
-          symbol: string;
-          lastPrice: string;
-          bidPrice: string;
-          askPrice: string;
-          priceChangePercent: string;
-          highPrice: string;
-          lowPrice: string;
-        }>;
-        for (const item of items) {
-          const existing = this.ticks.get(item.symbol);
-          if (!existing) continue;
-          const p = parseFloat(item.lastPrice);
-          if (!Number.isFinite(p)) continue;
-          this.ticks.set(item.symbol, {
-            ...existing,
-            price: Number(p.toFixed(existing.digits)),
-            bid: Number(parseFloat(item.bidPrice || item.lastPrice).toFixed(existing.digits)),
-            ask: Number(parseFloat(item.askPrice || item.lastPrice).toFixed(existing.digits)),
-            change24hPct: Number(parseFloat(item.priceChangePercent || '0').toFixed(2)),
-            high24h: Number(parseFloat(item.highPrice || item.lastPrice).toFixed(existing.digits)),
-            low24h: Number(parseFloat(item.lowPrice || item.lastPrice).toFixed(existing.digits)),
-            source: 'Binance Live Feed',
-            updatedAt: new Date().toISOString(),
-          });
-        }
-      }
-    } catch {
-      // Keep running smoothly
-    }
-
-    // 3. Fetch Metals & Indices live quotes via Yahoo Finance chart endpoint
     const yahooMap: Array<{ yahoo: string; symbol: string }> = [
       { yahoo: 'GC=F', symbol: 'XAUUSD' },
       { yahoo: 'SI=F', symbol: 'XAGUSD' },
@@ -284,12 +234,77 @@ class MarketFeedService {
       { yahoo: '^GSPC', symbol: 'SPX500' },
       { yahoo: '^DJI', symbol: 'US30' },
     ];
-    for (const pair of yahooMap) {
+
+    const fxTask = (async () => {
+      try {
+        const res = await fetch('https://api.frankfurter.app/latest?from=USD&to=EUR,GBP,JPY,CHF,AUD,CAD', {
+          signal: AbortSignal.timeout(2200),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { rates?: Record<string, number> };
+          const r = data.rates;
+          if (r) {
+            if (r.EUR) this.updateSpotSymbol('EURUSD', 1 / r.EUR, 'Frankfurter ECB Live');
+            if (r.GBP) this.updateSpotSymbol('GBPUSD', 1 / r.GBP, 'Frankfurter ECB Live');
+            if (r.JPY) this.updateSpotSymbol('USDJPY', r.JPY, 'Frankfurter ECB Live');
+            if (r.CHF) this.updateSpotSymbol('USDCHF', r.CHF, 'Frankfurter ECB Live');
+            if (r.AUD) this.updateSpotSymbol('AUDUSD', 1 / r.AUD, 'Frankfurter ECB Live');
+            if (r.CAD) this.updateSpotSymbol('USDCAD', r.CAD, 'Frankfurter ECB Live');
+            if (r.EUR && r.GBP) this.updateSpotSymbol('EURGBP', r.GBP / r.EUR, 'Frankfurter ECB Live');
+            if (r.EUR && r.JPY) this.updateSpotSymbol('EURJPY', r.JPY / r.EUR, 'Frankfurter ECB Live');
+            if (r.GBP && r.JPY) this.updateSpotSymbol('GBPJPY', r.JPY / r.GBP, 'Frankfurter ECB Live');
+          }
+        }
+      } catch {
+        // Keep running with current spot baseline
+      }
+    })();
+
+    const cryptoTask = (async () => {
+      try {
+        const res = await fetch(
+          'https://api.binance.com/api/v3/ticker/24hr?symbols=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]',
+          { signal: AbortSignal.timeout(2200) }
+        );
+        if (res.ok) {
+          const items = (await res.json()) as Array<{
+            symbol: string;
+            lastPrice: string;
+            bidPrice: string;
+            askPrice: string;
+            priceChangePercent: string;
+            highPrice: string;
+            lowPrice: string;
+          }>;
+          for (const item of items) {
+            const existing = this.ticks.get(item.symbol);
+            if (!existing) continue;
+            const p = parseFloat(item.lastPrice);
+            if (!Number.isFinite(p)) continue;
+            this.ticks.set(item.symbol, {
+              ...existing,
+              price: Number(p.toFixed(existing.digits)),
+              bid: Number(parseFloat(item.bidPrice || item.lastPrice).toFixed(existing.digits)),
+              ask: Number(parseFloat(item.askPrice || item.lastPrice).toFixed(existing.digits)),
+              change24hPct: Number(parseFloat(item.priceChangePercent || '0').toFixed(2)),
+              high24h: Number(parseFloat(item.highPrice || item.lastPrice).toFixed(existing.digits)),
+              low24h: Number(parseFloat(item.lowPrice || item.lastPrice).toFixed(existing.digits)),
+              source: 'Binance Live Feed',
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+      } catch {
+        // Keep running smoothly
+      }
+    })();
+
+    const yahooTasks = yahooMap.map(async (pair) => {
       try {
         const res = await fetch(
           `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(pair.yahoo)}?interval=1m&range=1d`,
           {
-            signal: AbortSignal.timeout(4500),
+            signal: AbortSignal.timeout(2200),
             headers: { 'User-Agent': 'Mozilla/5.0' },
           }
         );
@@ -308,7 +323,10 @@ class MarketFeedService {
       } catch {
         // Keep current spot baseline
       }
-    }
+    });
+
+    await Promise.allSettled([fxTask, cryptoTask, ...yahooTasks]);
+    this.lastBaselineFetchAt = Date.now();
   }
 
   private updateSpotSymbol(symbol: string, spotPrice: number, source: string, pct?: number): void {

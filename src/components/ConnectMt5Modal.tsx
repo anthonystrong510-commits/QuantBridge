@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X, Server, Shield, KeyRound, AlertCircle, Search } from 'lucide-react';
+import { X, Server, Shield, KeyRound, AlertCircle, Search, Link2 } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { Mt5Account } from '../types';
 
@@ -52,7 +52,7 @@ const CUSTOM_BROKER_VALUE = '__custom_broker__';
 const CUSTOM_SERVER_VALUE = '__custom_server__';
 
 export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalProps) {
-  const [bridgeMode, setBridgeMode] = useState<'mt5_bridge' | 'metaapi'>('mt5_bridge');
+  const [bridgeMode, setBridgeMode] = useState<'metaapi' | 'mt5_bridge'>('metaapi');
   const [directory, setDirectory] = useState<Mt5BrokerEntry[]>(FALLBACK_BROKERS);
   const [serverSearch, setServerSearch] = useState('');
 
@@ -63,8 +63,9 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
 
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
-  const [metaapiAccountId, setMetaapiAccountId] = useState('');
   const [metaapiToken, setMetaapiToken] = useState('');
+  const [metaapiAccountId, setMetaapiAccountId] = useState('');
+  const [mt5BridgeUrl, setMt5BridgeUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -152,11 +153,12 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
         body: JSON.stringify({
           brokerName: resolvedBrokerName,
           server: resolvedServer,
-          login,
+          login: login.trim(),
           password,
           bridgeMode,
-          metaapiAccountId: bridgeMode === 'metaapi' ? metaapiAccountId : undefined,
-          metaapiToken: bridgeMode === 'metaapi' ? metaapiToken : undefined,
+          metaapiToken: bridgeMode === 'metaapi' ? metaapiToken.trim() : undefined,
+          metaapiAccountId: bridgeMode === 'metaapi' && metaapiAccountId.trim() ? metaapiAccountId.trim() : undefined,
+          mt5BridgeUrl: bridgeMode === 'mt5_bridge' && mt5BridgeUrl.trim() ? mt5BridgeUrl.trim() : undefined,
         }),
       });
       onConnected(res.account, res.liveMetaApiSynced);
@@ -174,7 +176,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-white">Connect MT5 Broker Account</h2>
-            <p className="text-xs text-slate-400">Encrypted AES-256-GCM credential vault · Real-time broker sync</p>
+            <p className="text-xs text-slate-400">Encrypted AES-256-GCM credential vault · Real-time MT5 sync</p>
           </div>
           <button
             type="button"
@@ -189,21 +191,21 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
           <div className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
             <button
               type="button"
-              onClick={() => setBridgeMode('mt5_bridge')}
-              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                bridgeMode === 'mt5_bridge' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              MT5 Server Direct Bridge
-            </button>
-            <button
-              type="button"
               onClick={() => setBridgeMode('metaapi')}
               className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                 bridgeMode === 'metaapi' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              MetaApi Cloud REST
+              Live MT5 (MetaApi Cloud)
+            </button>
+            <button
+              type="button"
+              onClick={() => setBridgeMode('mt5_bridge')}
+              className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                bridgeMode === 'mt5_bridge' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Paper / Self-Hosted Bridge
             </button>
           </div>
 
@@ -316,39 +318,61 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
             </div>
           </div>
 
-          {bridgeMode === 'metaapi' && (
+          {bridgeMode === 'metaapi' ? (
             <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-3">
-              <div className="text-xs font-medium text-emerald-400">MetaApi Cloud Live Bridge Credentials</div>
-              <div className="grid grid-cols-1 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">MetaApi Account ID</label>
-                  <input
-                    type="text"
-                    required
-                    value={metaapiAccountId}
-                    onChange={(e) => setMetaapiAccountId(e.target.value)}
-                    placeholder="e.g. 6a8f1b2c-..."
-                    className="w-full bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">MetaApi Auth Token</label>
-                  <input
-                    type="password"
-                    value={metaapiToken}
-                    onChange={(e) => setMetaapiToken(e.target.value)}
-                    placeholder="Optional if METAAPI_TOKEN is set on server"
-                    className="w-full bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-emerald-400">MetaApi Live MT5 Terminal Bridge</span>
+                <span className="text-[10px] font-mono text-slate-400">Auto-Provisions Login & Server</span>
               </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  MetaApi Auth Token <span className="text-rose-400">*</span>
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={metaapiToken}
+                  onChange={(e) => setMetaapiToken(e.target.value)}
+                  placeholder="Paste your MetaApi API token (auto-links Deriv-Demo / real MT5)"
+                  className="w-full bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  MetaApi Account ID <span className="text-slate-500">(Optional — auto-created if blank)</span>
+                </label>
+                <input
+                  type="text"
+                  value={metaapiAccountId}
+                  onChange={(e) => setMetaapiAccountId(e.target.value)}
+                  placeholder="Leave blank to auto-provision by Login + Server"
+                  className="w-full bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-sky-400">
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Self-Hosted MT5 Bridge URL (Optional)</span>
+              </div>
+              <input
+                type="url"
+                value={mt5BridgeUrl}
+                onChange={(e) => setMt5BridgeUrl(e.target.value)}
+                placeholder="Leave blank for live-price Paper Sandbox, or enter https://your-vps-bridge"
+                className="w-full bg-[#111827] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+              />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Without a MetaApi token or self-hosted Python MT5 bridge URL, orders execute against the live-market Paper Sandbox ledger.
+              </p>
             </div>
           )}
 
           <div className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800/80 text-xs text-slate-400 flex items-start gap-2.5">
             <Shield className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             <span>
-              Select your verified broker and MT5 server for exact matching, or pick Custom if using a private server. Balance, equity, leverage, and broker symbols sync automatically on link.
+              Live MT5 mode connects directly to your broker server, imports open positions & history, and executes/closes real orders in your MetaTrader 5 terminal.
             </span>
           </div>
 
@@ -365,7 +389,7 @@ export function ConnectMt5Modal({ open, onClose, onConnected }: ConnectMt5ModalP
               disabled={loading}
               className="px-5 py-2 text-sm font-medium text-white rounded-lg bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:opacity-50 cursor-pointer"
             >
-              {loading ? 'Connecting & Syncing Symbols...' : 'Connect MT5 Account'}
+              {loading ? 'Connecting & Syncing MT5...' : 'Connect MT5 Account'}
             </button>
           </div>
         </form>

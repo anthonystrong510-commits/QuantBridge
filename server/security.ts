@@ -1,10 +1,8 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
 import type { Request, Response, NextFunction } from 'express';
 import { getApp, getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import firebaseConfig from '../firebase-applet-config.json';
 import { db, createNotification, logAudit } from './db';
 
 const SESSION_SECRET =
@@ -33,27 +31,11 @@ const CREDENTIAL_KEY = crypto
 
 export const SESSION_COOKIE_NAME = 'qb_session';
 
-function resolveFirebaseProjectId(): string | null {
+function resolveFirebaseProjectId(): string {
   if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  const candidates = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
-  try {
-    if (typeof import.meta !== 'undefined' && import.meta.url) {
-      candidates.push(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'firebase-applet-config.json'));
-    }
-  } catch {
-    // ignore in CJS bundle
-  }
-  for (const cfgPath of candidates) {
-    if (fs.existsSync(cfgPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-        if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
-          return parsed.projectId;
-        }
-      } catch {
-        // try next candidate
-      }
-    }
+  const cfgId = (firebaseConfig as { projectId?: string })?.projectId;
+  if (cfgId && cfgId !== 'remixed-project-id') {
+    return cfgId;
   }
   return 'gen-lang-client-0630044990';
 }

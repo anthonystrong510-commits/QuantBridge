@@ -399,6 +399,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   app.get('/api/mt5/accounts', requireAuth, async (req: AuthedRequest, res) => {
     try {
       await marketFeed.refreshIfStale();
+      await mt5Engine.syncLiveAccountsForUser(req.user!.id);
       await mt5Engine.reconcileNow();
       const rows = db
         .prepare(
@@ -414,20 +415,25 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   app.post('/api/mt5/connect', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { brokerName, server, login, password, bridgeMode, metaapiToken, metaapiAccountId } = req.body as {
-        brokerName?: string;
-        server?: string;
-        login?: string;
-        password?: string;
-        bridgeMode?: 'metaapi' | 'mt5_bridge';
-        metaapiToken?: string;
-        metaapiAccountId?: string;
-      };
+      const { brokerName, server, login, password, bridgeMode, metaapiToken, metaapiAccountId, mt5BridgeUrl } =
+        req.body as {
+          brokerName?: string;
+          server?: string;
+          login?: string;
+          password?: string;
+          bridgeMode?: 'metaapi' | 'mt5_bridge';
+          metaapiToken?: string;
+          metaapiAccountId?: string;
+          mt5BridgeUrl?: string;
+        };
 
       if (!brokerName?.trim() || !server?.trim() || !login?.trim() || !password?.trim()) {
         res.status(400).json({ error: 'Broker name, MT5 server, login ID, and trading password are required.' });
         return;
       }
+
+      const effectiveMode =
+        bridgeMode === 'metaapi' || (metaapiToken && metaapiToken.trim().length > 0) ? 'metaapi' : 'mt5_bridge';
 
       const result = await mt5Engine.connectBrokerAccount({
         userId: req.user!.id,
@@ -435,9 +441,10 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         server,
         login,
         password,
-        bridgeMode: bridgeMode === 'metaapi' ? 'metaapi' : 'mt5_bridge',
+        bridgeMode: effectiveMode,
         metaapiToken,
         metaapiAccountId,
+        mt5BridgeUrl,
       });
 
       res.status(201).json(result);
@@ -519,6 +526,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   app.get('/api/trades', requireAuth, async (req: AuthedRequest, res) => {
     try {
       await marketFeed.refreshIfStale();
+      await mt5Engine.syncLiveAccountsForUser(req.user!.id);
       await mt5Engine.reconcileNow();
       const rows = db
         .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 150`)
@@ -685,7 +693,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
     }
   });
 
-  // Deploy & run multiple independent AI agents simultaneously on distinct symbols
+  // Deploy & execute up to 3 independent AI symbol-pair agents separately
   app.post('/api/bots/multi-agent', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
     try {
       const { mt5AccountId, symbols, stopOthers } = req.body as {
@@ -710,14 +718,16 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
             .map((s) => String(s || '').trim().toUpperCase())
             .filter((s) => s.length >= 3 && s !== '*')
         )
-      ).slice(0, 12);
+      ).slice(0, 3);
 
       if (uniqueSymbols.length === 0) {
-        res.status(400).json({ error: 'Provide at least one valid broker symbol.' });
+        res.status(400).json({ error: 'Provide up to 3 valid broker symbol pairs.' });
         return;
       }
 
       const now = new Date().toISOString();
+      const botIds: string[] = [];
+
       await enqueueDb(() => {
         if (stopOthers) {
           db.prepare(`UPDATE bot_configs SET is_enabled = 0 WHERE mt5_account_id = ? AND strategy_id = 'auto_ai'`).run(
@@ -734,31 +744,67 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
           if (existing) {
             db.prepare(`UPDATE bot_configs SET is_enabled = 1, is_global = 0 WHERE id = ?`).run(existing.id);
+            botIds.push(existing.id);
           } else {
+            const newBotId = `bot_${crypto.randomUUID()}`;
             db.prepare(
               `INSERT INTO bot_configs (
                 id, user_id, mt5_account_id, symbol, strategy_id, is_enabled, is_global,
                 risk_percent, lot_size, stop_loss_pips, take_profit_pips, max_open_trades, timeframe, created_at
               ) VALUES (?, ?, ?, ?, 'auto_ai', 1, 0, 1.0, 0.01, 25, 50, 3, 'Adaptive', ?)`
-            ).run(`bot_${crypto.randomUUID()}`, acc.user_id, mt5AccountId, sym, now);
+            ).run(newBotId, acc.user_id, mt5AccountId, sym, now);
+            botIds.push(newBotId);
           }
         }
 
         const notif = createNotification(
           acc.user_id,
           'trade',
-          `Multi-Agent Fleet Launched (${uniqueSymbols.length} Symbols)`,
-          `Independent AI agents running on ${uniqueSymbols.join(', ')} (${acc.broker_name} #${acc.login}).`
+          `Multi-Agent Fleet Launched (${uniqueSymbols.length} Pairs)`,
+          `Independent AI agents running separately on ${uniqueSymbols.join(', ')} (${acc.broker_name} #${acc.login}).`
         );
         emitToUser(acc.user_id, 'notification', notif);
       });
 
       await marketFeed.refreshIfStale();
-      const tradesOpened = await mt5Engine.evaluateActiveBots(acc.id);
+      const executions = [];
+      for (const bId of botIds) {
+        const outcome = await mt5Engine.executeSingleBotAgent(bId);
+        executions.push(outcome);
+      }
+      const tradesOpened = executions.filter((e) => e.opened).length;
       const bots = db.prepare(`SELECT * FROM bot_configs WHERE mt5_account_id = ? ORDER BY created_at DESC`).all(acc.id);
-      res.status(201).json({ bots, tradesOpened, symbols: uniqueSymbols });
+      res.status(201).json({ bots, tradesOpened, symbols: uniqueSymbols, executions });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to launch multi-agent fleet.' });
+    }
+  });
+
+  // Execute one single symbol agent independently
+  app.post('/api/bots/:id/execute-now', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
+    try {
+      const bot = db.prepare(`SELECT id, user_id, mt5_account_id FROM bot_configs WHERE id = ?`).get(req.params.id) as
+        | { id: string; user_id: string; mt5_account_id: string }
+        | undefined;
+      if (!bot) {
+        res.status(404).json({ error: 'Agent not found.' });
+        return;
+      }
+      const acc = db.prepare(`SELECT admin_managed_granted FROM mt5_accounts WHERE id = ?`).get(bot.mt5_account_id) as
+        | { admin_managed_granted: number }
+        | undefined;
+      if (bot.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc?.admin_managed_granted === 1)) {
+        res.status(403).json({ error: 'Unauthorized.' });
+        return;
+      }
+      await enqueueDb(() => {
+        db.prepare(`UPDATE bot_configs SET is_enabled = 1 WHERE id = ?`).run(bot.id);
+      });
+      await marketFeed.refreshIfStale();
+      const execution = await mt5Engine.executeSingleBotAgent(bot.id);
+      res.json({ execution });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Agent execution failed.' });
     }
   });
 

@@ -37,7 +37,16 @@ function parseAccountSymbols(acc?: Mt5Account): string[] {
   if (!acc?.symbols_json) return [];
   try {
     const parsed = JSON.parse(acc.symbols_json) as unknown;
-    return Array.isArray(parsed) ? parsed.map((s) => String(s)) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && 'symbol' in item) {
+          return String((item as { symbol: unknown }).symbol || '');
+        }
+        return '';
+      })
+      .filter(Boolean);
   } catch {
     return [];
   }
@@ -59,9 +68,10 @@ export function BotsAndMt5View({
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accounts[0]?.id || '');
   const [botSymbol, setBotSymbol] = useState('BTCUSDT');
   const [aiScope, setAiScope] = useState<'all' | 'multi' | 'single'>('multi');
-  const [selectedMultiSymbols, setSelectedMultiSymbols] = useState<string[]>(['BTCUSDT', 'ETHUSDT', 'EURUSD', 'XAUUSD']);
+  const [selectedMultiSymbols, setSelectedMultiSymbols] = useState<string[]>(['BTCUSDT', 'EURUSD', 'XAUUSD']);
   const [mt5TradesTab, setMt5TradesTab] = useState<'open' | 'history'>('open');
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [executingBotId, setExecutingBotId] = useState<string | null>(null);
   const [togglingAi, setTogglingAi] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -128,19 +138,28 @@ export function BotsAndMt5View({
     try {
       if (aiScope === 'multi' && targetSym === undefined && globalOverride === undefined) {
         if (selectedMultiSymbols.length === 0) {
-          setError('Select at least one symbol for multi-agent trading.');
+          setError('Select 1 to 3 symbol pairs for separate multi-agent execution.');
           setTogglingAi(false);
           return;
         }
-        const res = await apiFetch<{ symbols: string[]; tradesOpened: number }>('/api/bots/multi-agent', {
+        const res = await apiFetch<{
+          symbols: string[];
+          tradesOpened: number;
+          executions?: Array<{ symbol: string; opened: boolean; side: string; ticketId?: string }>;
+        }>('/api/bots/multi-agent', {
           method: 'POST',
           body: JSON.stringify({
             mt5AccountId: activeAccount.id,
-            symbols: selectedMultiSymbols,
+            symbols: selectedMultiSymbols.slice(0, 3),
           }),
         });
+        const summary = res.executions
+          ? res.executions
+              .map((ex) => `${ex.symbol}: ${ex.opened ? `${ex.side} #${ex.ticketId}` : ex.side}`)
+              .join(' | ')
+          : `${res.tradesOpened} trade(s) opened`;
         setStatusMsg(
-          `${res.symbols.length} independent AI agents running (${res.symbols.join(', ')}) — ${res.tradesOpened} trade(s) opened.`
+          `${res.symbols.length} symbol agents executed separately (${summary}).`
         );
       } else {
         const useGlobal = globalOverride !== undefined ? globalOverride : aiScope === 'all';
@@ -207,6 +226,35 @@ export function BotsAndMt5View({
     }
     await apiFetch(`/api/bots/${botId}/toggle`, { method: 'POST' });
     onRefreshAll();
+  };
+
+  const handleExecuteBotNow = async (botId: string) => {
+    if (!isSubscribed) {
+      onGoToPaywall();
+      return;
+    }
+    setExecutingBotId(botId);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        execution: { symbol: string; opened: boolean; side: string; ticketId?: string; reason: string; error?: string };
+      }>(`/api/bots/${botId}/execute-now`, { method: 'POST' });
+      const ex = res.execution;
+      if (ex.error) {
+        setError(`${ex.symbol}: ${ex.error}`);
+      } else {
+        setStatusMsg(
+          ex.opened
+            ? `${ex.symbol} executed separately: ${ex.side} #${ex.ticketId}`
+            : `${ex.symbol}: ${ex.reason}`
+        );
+      }
+      onRefreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Agent execution failed.');
+    } finally {
+      setExecutingBotId(null);
+    }
   };
 
   const handleDeleteBot = async (botId: string) => {
@@ -319,7 +367,9 @@ export function BotsAndMt5View({
                   </div>
 
                   <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-400 font-mono">{syncedCount} synced symbols</span>
+                    <span className="text-slate-400 font-mono">
+                      {acc.bridge_mode === 'metaapi' ? 'MetaApi Live' : 'Paper Bridge'} · {syncedCount} symbols
+                    </span>
                     <button
                       type="button"
                       disabled={syncingId === acc.id}
@@ -327,7 +377,7 @@ export function BotsAndMt5View({
                       className="px-2.5 py-1.5 rounded-lg bg-[#0B0F17] border border-slate-700 hover:border-emerald-500 text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${syncingId === acc.id ? 'animate-spin' : ''}`} />
-                      <span>{syncingId === acc.id ? 'Syncing...' : 'Sync Symbols'}</span>
+                      <span>{syncingId === acc.id ? 'Syncing...' : 'Sync Positions'}</span>
                     </button>
                   </div>
                 </div>
@@ -642,35 +692,41 @@ export function BotsAndMt5View({
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-300 font-medium flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-emerald-400" />
-                    Select Multiple Symbols ({selectedMultiSymbols.length})
+                    Select Up to 3 Symbol Pairs ({selectedMultiSymbols.length}/3)
                   </span>
                   <button
                     type="button"
                     onClick={() =>
                       setSelectedMultiSymbols(
-                        selectedMultiSymbols.length >= 6
-                          ? ['BTCUSDT', 'EURUSD']
-                          : brokerSymbols.slice(0, 6).map((t) => t.symbol)
+                        selectedMultiSymbols.length === 3
+                          ? ['BTCUSDT']
+                          : brokerSymbols.slice(0, 3).map((t) => t.symbol)
                       )
                     }
                     className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
                   >
-                    {selectedMultiSymbols.length >= 6 ? 'Reset' : 'Select Top 6'}
+                    {selectedMultiSymbols.length === 3 ? 'Reset' : 'Top 3 Pairs'}
                   </button>
                 </div>
                 <div className="grid grid-cols-3 gap-1.5 max-h-40 overflow-y-auto">
                   {brokerSymbols.map((t) => {
                     const checked = selectedMultiSymbols.includes(t.symbol);
+                    const disabled = !checked && selectedMultiSymbols.length >= 3;
                     return (
                       <button
                         key={t.symbol}
                         type="button"
+                        disabled={disabled}
                         onClick={() =>
                           setSelectedMultiSymbols((prev) =>
-                            prev.includes(t.symbol) ? prev.filter((s) => s !== t.symbol) : [...prev, t.symbol]
+                            prev.includes(t.symbol)
+                              ? prev.filter((s) => s !== t.symbol)
+                              : prev.length < 3
+                                ? [...prev, t.symbol]
+                                : prev
                           )
                         }
-                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono text-left cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono text-left cursor-pointer disabled:opacity-40 ${
                           checked
                             ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
                             : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700'
@@ -874,6 +930,14 @@ export function BotsAndMt5View({
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={executingBotId === b.id}
+                          onClick={() => handleExecuteBotNow(b.id)}
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-950/60 border border-sky-700 text-sky-200 hover:bg-sky-600 hover:text-white cursor-pointer disabled:opacity-50"
+                        >
+                          {executingBotId === b.id ? 'Running...' : 'Execute'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleToggleBot(b.id)}

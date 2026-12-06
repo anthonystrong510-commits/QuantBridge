@@ -11,6 +11,12 @@ export async function getVercelApp(): Promise<express.Express> {
 
       const app = express();
       app.set('trust proxy', true);
+      app.use((req, _res, next) => {
+        if (!req.readable && (req as unknown as { body?: unknown }).body !== undefined) {
+          (req as unknown as { _body?: boolean })._body = true;
+        }
+        next();
+      });
       app.use(express.json({ limit: '1mb' }));
 
       app.use((req, res, next) => {
