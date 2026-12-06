@@ -4,9 +4,13 @@ import { decryptSecret, encryptSecret } from './security';
 import { marketFeed, type MarketSymbolTick } from './marketFeed';
 import {
   calcATR,
+  calcEMA,
+  calcMACD,
+  calcRSI,
   calculatePositionSize,
   evaluateDisciplineGate,
   evaluateStrategySignal,
+  getContractSpec,
   getPipSize,
   type Candle,
 } from './strategies';
@@ -72,7 +76,10 @@ function selectBestAutonomousDecision(params: {
   symbol: string;
   candles: Candle[];
   equity: number;
+  freeMargin: number;
+  leverage: number;
   price: number;
+  hasOpenPosition: boolean;
 }): {
   strategyId: string;
   action: 'BUY' | 'SELL' | 'HOLD';
@@ -111,15 +118,62 @@ function selectBestAutonomousDecision(params: {
     }
   }
 
-  // Risk scales dynamically with signal confidence (0.6% to 1.5% of account equity)
-  const dynamicRiskPct = best.confidence >= 0.84 ? 1.5 : best.confidence >= 0.8 ? 1.1 : 0.75;
-  const lotSize = calculatePositionSize({
+  // If no strict single-bar crossover fired and agent has no open position yet on this symbol,
+  // score multi-factor directional regime (EMA9/21 + MACD histogram + RSI + tick velocity)
+  if (best.action === 'HOLD' && !params.hasOpenPosition && params.candles.length >= 30) {
+    const closes = params.candles.map((c) => c.close);
+    const idx = closes.length - 1;
+    const ema9 = calcEMA(closes, 9)[idx];
+    const ema21 = calcEMA(closes, 21)[idx];
+    const rsi = calcRSI(closes, 14)[idx] || 50;
+    const { histogram } = calcMACD(closes);
+    const hist = histogram[idx] || 0;
+    const prev3 = closes[Math.max(0, idx - 3)];
+    const vel = closes[idx] - prev3;
+
+    let bullScore = 0;
+    let bearScore = 0;
+    if (ema9 > ema21) bullScore += 1;
+    else if (ema9 < ema21) bearScore += 1;
+    if (hist > 0) bullScore += 1;
+    else if (hist < 0) bearScore += 1;
+    if (rsi >= 50.5) bullScore += 1;
+    else if (rsi <= 49.5) bearScore += 1;
+    if (vel > 0) bullScore += 1;
+    else if (vel < 0) bearScore += 1;
+
+    if (bullScore >= 2 && bullScore > bearScore) {
+      best = {
+        strategyId: 'freqtrade_ema_rsi',
+        action: 'BUY',
+        confidence: bullScore >= 3 ? 0.77 : 0.72,
+        reason: `Multi-factor bullish regime (${bullScore}/4 aligned: EMA/MACD/RSI ${rsi.toFixed(1)})`,
+      };
+    } else if (bearScore >= 2 && bearScore > bullScore) {
+      best = {
+        strategyId: 'canslim_momentum',
+        action: 'SELL',
+        confidence: bearScore >= 3 ? 0.77 : 0.72,
+        reason: `Multi-factor bearish regime (${bearScore}/4 aligned: EMA/MACD/RSI ${rsi.toFixed(1)})`,
+      };
+    }
+  }
+
+  // Risk scales dynamically with signal confidence (0.65% to 1.5% of account equity) and stays within free margin
+  const dynamicRiskPct = best.confidence >= 0.84 ? 1.5 : best.confidence >= 0.78 ? 1.1 : 0.75;
+  let lotSize = calculatePositionSize({
     equity: params.equity,
     riskPercent: dynamicRiskPct,
     stopLossPips,
     symbol: params.symbol,
     price: params.price,
   });
+
+  const spec = getContractSpec(params.symbol, params.price);
+  const notionalPerLot = spec.baseIsUsd ? spec.contractSize : spec.contractSize * params.price;
+  const marginPerLot = notionalPerLot / Math.max(1, params.leverage);
+  const maxSafeLots = Math.max(0.01, (params.freeMargin * 0.2) / Math.max(1, marginPerLot));
+  lotSize = Number(Math.min(lotSize, Math.floor(maxSafeLots * 100) / 100 || 0.01).toFixed(2));
 
   return {
     ...best,
@@ -146,7 +200,7 @@ class Mt5ExecutionEngine {
 
     this.botTimer = setInterval(() => {
       void this.evaluateActiveBots();
-    }, 6000);
+    }, 4000);
   }
 
   public stop(): void {
@@ -154,15 +208,63 @@ class Mt5ExecutionEngine {
     if (this.botTimer) clearInterval(this.botTimer);
   }
 
+  public async reconcileNow(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastPriceEval < 1200) return;
+    this.lastPriceEval = now;
+    await this.reconcileOpenTrades(marketFeed.getAllTicks());
+  }
+
   private calculateTradeProfit(trade: TradeRow, currentPrice: number): number {
-    const pip = getPipSize(trade.symbol);
+    const spec = getContractSpec(trade.symbol, currentPrice);
     const diff = trade.side === 'BUY' ? currentPrice - trade.open_price : trade.open_price - currentPrice;
-    const pips = diff / pip;
-    const pipValuePerLot =
-      trade.symbol.includes('BTC') || trade.symbol.includes('US100') || trade.symbol.includes('SPX') || trade.symbol.includes('US30')
-        ? 1.0
-        : 10.0;
-    return Number((pips * trade.volume * pipValuePerLot - trade.commission).toFixed(2));
+    const pips = diff / spec.pipSize;
+    return Number((pips * trade.volume * spec.pipValuePerLot - trade.commission).toFixed(2));
+  }
+
+  private calculateTradeMargin(symbol: string, volume: number, openPrice: number, leverage: number): number {
+    const spec = getContractSpec(symbol, openPrice);
+    const notionalUsd = spec.baseIsUsd ? volume * spec.contractSize : volume * spec.contractSize * openPrice;
+    return Number((notionalUsd / Math.max(1, leverage)).toFixed(2));
+  }
+
+  private recalculateAccountStateSync(accountId: string): void {
+    const acc = db.prepare(`SELECT id, balance, leverage FROM mt5_accounts WHERE id = ?`).get(accountId) as
+      | { id: string; balance: number; leverage: number }
+      | undefined;
+    if (!acc) return;
+    const openRows = db
+      .prepare(`SELECT symbol, volume, open_price, profit FROM trades WHERE mt5_account_id = ? AND status = 'OPEN'`)
+      .all(accountId) as Array<{ symbol: string; volume: number; open_price: number; profit: number }>;
+
+    let floatingPnl = 0;
+    let usedMargin = 0;
+    for (const row of openRows) {
+      floatingPnl += row.profit;
+      usedMargin += this.calculateTradeMargin(row.symbol, row.volume, row.open_price, acc.leverage);
+    }
+    const equity = Number((acc.balance + floatingPnl).toFixed(2));
+    usedMargin = Number(usedMargin.toFixed(2));
+    const freeMargin = Number((equity - usedMargin).toFixed(2));
+    db.prepare(`UPDATE mt5_accounts SET equity = ?, margin = ?, free_margin = ?, last_sync_at = ? WHERE id = ?`).run(
+      equity,
+      usedMargin,
+      freeMargin,
+      new Date().toISOString(),
+      accountId
+    );
+  }
+
+  private emitPortfolioForUser(uid: string): void {
+    const updatedTrades = db
+      .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 100`)
+      .all(uid);
+    const updatedAccounts = db
+      .prepare(
+        `SELECT id, user_id, broker_name, server, login, bridge_mode, metaapi_account_id, balance, equity, margin, free_margin, leverage, currency, connection_status, admin_managed_granted, admin_granted_at, symbols_json, last_sync_at, created_at FROM mt5_accounts WHERE user_id = ? ORDER BY created_at DESC`
+      )
+      .all(uid);
+    this.emitter?.(uid, 'portfolio_update', { trades: updatedTrades, accounts: updatedAccounts });
   }
 
   private async reconcileOpenTrades(ticks: MarketSymbolTick[]): Promise<void> {
@@ -214,40 +316,14 @@ class Mt5ExecutionEngine {
         }
 
         for (const accId of affectedAccounts) {
-          const acc = db.prepare(`SELECT id, balance, leverage FROM mt5_accounts WHERE id = ?`).get(accId) as
-            | { id: string; balance: number; leverage: number }
-            | undefined;
-          if (!acc) continue;
-          const agg = db
-            .prepare(
-              `SELECT COALESCE(SUM(profit), 0) as floatingPnl, COALESCE(SUM(volume * open_price), 0) as notional FROM trades WHERE mt5_account_id = ? AND status = 'OPEN'`
-            )
-            .get(accId) as { floatingPnl: number; notional: number };
-          const equity = Number((acc.balance + agg.floatingPnl).toFixed(2));
-          const usedMargin = Number((agg.notional / Math.max(1, acc.leverage)).toFixed(2));
-          const freeMargin = Number((equity - usedMargin).toFixed(2));
-          db.prepare(`UPDATE mt5_accounts SET equity = ?, margin = ?, free_margin = ?, last_sync_at = ? WHERE id = ?`).run(
-            equity,
-            usedMargin,
-            freeMargin,
-            new Date().toISOString(),
-            accId
-          );
+          this.recalculateAccountStateSync(accId);
         }
       });
       tx();
     });
 
     for (const uid of affectedUsers) {
-      const updatedTrades = db
-        .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 50`)
-        .all(uid);
-      const updatedAccounts = db
-        .prepare(
-          `SELECT id, user_id, broker_name, server, login, bridge_mode, metaapi_account_id, balance, equity, margin, free_margin, leverage, currency, connection_status, admin_managed_granted, admin_granted_at, symbols_json, last_sync_at, created_at FROM mt5_accounts WHERE user_id = ?`
-        )
-        .all(uid);
-      this.emitter?.(uid, 'portfolio_update', { trades: updatedTrades, accounts: updatedAccounts });
+      this.emitPortfolioForUser(uid);
     }
   }
 
@@ -549,12 +625,20 @@ class Mt5ExecutionEngine {
 
     const id = `trd_${crypto.randomUUID()}`;
     const ticketId = `${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const spec = getContractSpec(symbol, entryPrice);
     const commission = Number((volume * 3.5).toFixed(2));
+    const requiredMargin = this.calculateTradeMargin(symbol, volume, entryPrice, account.leverage);
+    if (requiredMargin > account.free_margin) {
+      throw new Error(
+        `Insufficient available free margin ($${account.free_margin.toFixed(2)} free, $${requiredMargin.toFixed(2)} required).`
+      );
+    }
+
     const initialMark = params.side === 'BUY' ? tick.bid : tick.ask;
     const initialProfit = Number(
-      (((params.side === 'BUY' ? initialMark - entryPrice : entryPrice - initialMark) / pip) *
+      (((params.side === 'BUY' ? initialMark - entryPrice : entryPrice - initialMark) / spec.pipSize) *
         volume *
-        (symbol.includes('BTC') || symbol.includes('US100') || symbol.includes('SPX') || symbol.includes('US30') ? 1 : 10) -
+        spec.pipValuePerLot -
         commission
       ).toFixed(2)
     );
@@ -586,16 +670,19 @@ class Mt5ExecutionEngine {
         openedAt
       );
 
+      this.recalculateAccountStateSync(account.id);
+
       const notif = createNotification(
         account.user_id,
         'trade',
         `Order Executed: ${params.side} ${volume} ${symbol}`,
-        `Ticket #${ticketId} opened @ ${entryPrice} (${params.strategyId || 'Manual'}).`
+        `Ticket #${ticketId} opened @ ${entryPrice} (Margin $${requiredMargin.toFixed(2)}).`
       );
       this.emitter?.(account.user_id, 'notification', notif);
     });
 
     const trade = db.prepare(`SELECT * FROM trades WHERE id = ?`).get(id) as TradeRow;
+    this.emitPortfolioForUser(account.user_id);
     this.emitter?.(account.user_id, 'trade_executed', trade);
     return trade;
   }
@@ -631,6 +718,8 @@ class Mt5ExecutionEngine {
         account.id
       );
 
+      this.recalculateAccountStateSync(account.id);
+
       const notif = createNotification(
         trade.user_id,
         'trade',
@@ -642,20 +731,42 @@ class Mt5ExecutionEngine {
     });
 
     const updated = db.prepare(`SELECT * FROM trades WHERE id = ?`).get(trade.id) as TradeRow;
+    this.emitPortfolioForUser(trade.user_id);
     this.emitter?.(trade.user_id, 'trade_closed', updated);
     return updated;
   }
 
-  private async evaluateActiveBots(): Promise<void> {
-    const bots = db
-      .prepare(
-        `SELECT b.*, u.subscription_status, u.role, a.connection_status, a.equity
+  public async closeAllOpenTrades(actorUserId: string, isAdmin: boolean, accountId?: string): Promise<number> {
+    const query = accountId
+      ? db.prepare(`SELECT id FROM trades WHERE status = 'OPEN' AND mt5_account_id = ?`).all(accountId)
+      : db.prepare(`SELECT id FROM trades WHERE status = 'OPEN' AND user_id = ?`).all(actorUserId);
+    const rows = query as Array<{ id: string }>;
+    let closedCount = 0;
+    for (const r of rows) {
+      try {
+        await this.closeTrade(r.id, actorUserId, isAdmin);
+        closedCount += 1;
+      } catch {
+        // continue closing remaining trades
+      }
+    }
+    return closedCount;
+  }
+
+  public async evaluateActiveBots(accountIdFilter?: string): Promise<number> {
+    const sql = accountIdFilter
+      ? `SELECT b.*, u.subscription_status, u.role, a.connection_status, a.equity, a.free_margin, a.leverage
          FROM bot_configs b
          JOIN users u ON u.id = b.user_id
          JOIN mt5_accounts a ON a.id = b.mt5_account_id
-         WHERE b.is_enabled = 1 AND a.connection_status = 'connected' AND (u.role = 'admin' OR u.subscription_status = 'active')`
-      )
-      .all() as Array<{
+         WHERE b.is_enabled = 1 AND a.connection_status = 'connected' AND b.mt5_account_id = ? AND (u.role = 'admin' OR u.subscription_status = 'active')`
+      : `SELECT b.*, u.subscription_status, u.role, a.connection_status, a.equity, a.free_margin, a.leverage
+         FROM bot_configs b
+         JOIN users u ON u.id = b.user_id
+         JOIN mt5_accounts a ON a.id = b.mt5_account_id
+         WHERE b.is_enabled = 1 AND a.connection_status = 'connected' AND (u.role = 'admin' OR u.subscription_status = 'active')`;
+
+    const bots = (accountIdFilter ? db.prepare(sql).all(accountIdFilter) : db.prepare(sql).all()) as Array<{
       id: string;
       user_id: string;
       mt5_account_id: string;
@@ -668,19 +779,42 @@ class Mt5ExecutionEngine {
       take_profit_pips: number;
       max_open_trades: number;
       equity: number;
+      free_margin: number;
+      leverage: number;
       last_run_at: string | null;
     }>;
 
-    if (bots.length === 0) return;
+    if (bots.length === 0) return 0;
 
     const allSymbols = marketFeed.getAvailableSymbols().map((s) => s.symbol);
+    let tradesOpened = 0;
 
     for (const bot of bots) {
-      const targetSymbols = bot.symbol === '*' || bot.is_global ? allSymbols.slice(0, 6) : [bot.symbol];
+      const targetSymbols =
+        bot.symbol === '*' || bot.is_global
+          ? ['BTCUSDT', 'ETHUSDT', 'EURUSD', 'GBPUSD', 'USDJPY', 'XAUUSD', 'US100', 'SOLUSDT'].filter((s) =>
+              allSymbols.includes(s)
+            )
+          : [bot.symbol];
+
       for (const sym of targetSymbols) {
         const candles = marketFeed.getCandles(sym);
         const tick = marketFeed.getTick(sym);
-        if (!tick || candles.length < 40) continue;
+        if (!tick || candles.length < 30) continue;
+
+        const botOpenForSym = (
+          db
+            .prepare(`SELECT COUNT(*) as c FROM trades WHERE bot_id = ? AND symbol = ? AND status = 'OPEN'`)
+            .get(bot.id, sym) as { c: number }
+        ).c;
+
+        const accLatest = db
+          .prepare(`SELECT equity, free_margin, leverage FROM mt5_accounts WHERE id = ?`)
+          .get(bot.mt5_account_id) as { equity: number; free_margin: number; leverage: number } | undefined;
+
+        const equity = accLatest?.equity ?? bot.equity;
+        const freeMargin = accLatest?.free_margin ?? bot.free_margin;
+        const leverage = accLatest?.leverage ?? bot.leverage;
 
         let chosenStrategy = bot.strategy_id;
         let action: 'BUY' | 'SELL' | 'HOLD' = 'HOLD';
@@ -693,8 +827,11 @@ class Mt5ExecutionEngine {
           const decision = selectBestAutonomousDecision({
             symbol: sym,
             candles,
-            equity: bot.equity,
+            equity,
+            freeMargin,
+            leverage,
             price: tick.price,
+            hasOpenPosition: botOpenForSym > 0,
           });
           chosenStrategy = decision.strategyId;
           action = decision.action;
@@ -756,11 +893,13 @@ class Mt5ExecutionEngine {
             signalReason: `Auto AI (${chosenStrategy}): ${reason}`,
             botId: bot.id,
           });
+          tradesOpened += 1;
         } catch {
           // Skip failed tick execution
         }
       }
     }
+    return tradesOpened;
   }
 }
 

@@ -332,7 +332,8 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   // ---------------- MARKET DATA & STRATEGIES ----------------
 
-  app.get('/api/market/ticks', requireAuth, (_req, res) => {
+  app.get('/api/market/ticks', requireAuth, async (_req, res) => {
+    await marketFeed.refreshIfStale();
     res.json({
       ticks: marketFeed.getAllTicks(),
       symbols: marketFeed.getAvailableSymbols(),
@@ -340,7 +341,8 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
     });
   });
 
-  app.get('/api/market/candles/:symbol', requireAuth, (req, res) => {
+  app.get('/api/market/candles/:symbol', requireAuth, async (req, res) => {
+    await marketFeed.refreshIfStale();
     const symbol = String(req.params.symbol || 'BTCUSDT').toUpperCase();
     res.json({
       symbol,
@@ -351,7 +353,9 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   // ---------------- MT5 BROKER ACCOUNTS & WALLET DELEGATION ----------------
 
-  app.get('/api/mt5/accounts', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/mt5/accounts', requireAuth, async (req: AuthedRequest, res) => {
+    await marketFeed.refreshIfStale();
+    await mt5Engine.reconcileNow();
     const rows = db
       .prepare(
         `SELECT id, user_id, broker_name, server, login, bridge_mode, metaapi_account_id, balance, equity, margin, free_margin, leverage, currency, connection_status, admin_managed_granted, admin_granted_at, symbols_json, last_sync_at, created_at
@@ -465,9 +469,11 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   // ---------------- TRADES & BOTS ----------------
 
-  app.get('/api/trades', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/trades', requireAuth, async (req: AuthedRequest, res) => {
+    await marketFeed.refreshIfStale();
+    await mt5Engine.reconcileNow();
     const rows = db
-      .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 100`)
+      .prepare(`SELECT * FROM trades WHERE user_id = ? ORDER BY opened_at DESC LIMIT 150`)
       .all(req.user!.id);
     res.json({ trades: rows });
   });
@@ -512,6 +518,27 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
       res.status(201).json({ trade });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Order execution failed.' });
+    }
+  });
+
+  app.post('/api/trades/close-all', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { mt5AccountId } = (req.body || {}) as { mt5AccountId?: string };
+      if (mt5AccountId) {
+        const acc = db.prepare(`SELECT * FROM mt5_accounts WHERE id = ?`).get(mt5AccountId) as Mt5AccountRow | undefined;
+        if (!acc || (acc.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc.admin_managed_granted === 1))) {
+          res.status(403).json({ error: 'Unauthorized MT5 account.' });
+          return;
+        }
+      }
+      const closedCount = await mt5Engine.closeAllOpenTrades(
+        req.user!.id,
+        req.user!.role === 'admin',
+        mt5AccountId
+      );
+      res.json({ closedCount });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to close open positions.' });
     }
   });
 
@@ -569,7 +596,13 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
           );
           emitToUser(acc.user_id, 'notification', notif);
         });
-        res.json({ is_enabled: next, id: existing.id });
+        let tradesOpened = 0;
+        if (next === 1) {
+          await marketFeed.refreshIfStale();
+          tradesOpened = await mt5Engine.evaluateActiveBots(acc.id);
+        }
+        const updatedBot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(existing.id);
+        res.json({ is_enabled: next, id: existing.id, bot: updatedBot, tradesOpened });
         return;
       }
 
@@ -592,10 +625,89 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         emitToUser(acc.user_id, 'notification', notif);
       });
 
+      await marketFeed.refreshIfStale();
+      const tradesOpened = await mt5Engine.evaluateActiveBots(acc.id);
       const bot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(id);
-      res.status(201).json({ is_enabled: 1, bot });
+      res.status(201).json({ is_enabled: 1, id, bot, tradesOpened });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to toggle AI trading.' });
+    }
+  });
+
+  // Deploy & run multiple independent AI agents simultaneously on distinct symbols
+  app.post('/api/bots/multi-agent', requireAuth, requireActiveSubscription, async (req: AuthedRequest, res) => {
+    try {
+      const { mt5AccountId, symbols, stopOthers } = req.body as {
+        mt5AccountId?: string;
+        symbols?: string[];
+        stopOthers?: boolean;
+      };
+      if (!mt5AccountId || !Array.isArray(symbols) || symbols.length === 0) {
+        res.status(400).json({ error: 'MT5 account and at least one symbol are required.' });
+        return;
+      }
+
+      const acc = db.prepare(`SELECT * FROM mt5_accounts WHERE id = ?`).get(mt5AccountId) as Mt5AccountRow | undefined;
+      if (!acc || (acc.user_id !== req.user!.id && !(req.user!.role === 'admin' && acc.admin_managed_granted === 1))) {
+        res.status(403).json({ error: 'Unauthorized MT5 account.' });
+        return;
+      }
+
+      const uniqueSymbols = Array.from(
+        new Set(
+          symbols
+            .map((s) => String(s || '').trim().toUpperCase())
+            .filter((s) => s.length >= 3 && s !== '*')
+        )
+      ).slice(0, 12);
+
+      if (uniqueSymbols.length === 0) {
+        res.status(400).json({ error: 'Provide at least one valid broker symbol.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await enqueueDb(() => {
+        if (stopOthers) {
+          db.prepare(`UPDATE bot_configs SET is_enabled = 0 WHERE mt5_account_id = ? AND strategy_id = 'auto_ai'`).run(
+            mt5AccountId
+          );
+        }
+
+        for (const sym of uniqueSymbols) {
+          const existing = db
+            .prepare(
+              `SELECT id FROM bot_configs WHERE mt5_account_id = ? AND symbol = ? AND strategy_id = 'auto_ai' LIMIT 1`
+            )
+            .get(mt5AccountId, sym) as { id: string } | undefined;
+
+          if (existing) {
+            db.prepare(`UPDATE bot_configs SET is_enabled = 1, is_global = 0 WHERE id = ?`).run(existing.id);
+          } else {
+            db.prepare(
+              `INSERT INTO bot_configs (
+                id, user_id, mt5_account_id, symbol, strategy_id, is_enabled, is_global,
+                risk_percent, lot_size, stop_loss_pips, take_profit_pips, max_open_trades, timeframe, created_at
+              ) VALUES (?, ?, ?, ?, 'auto_ai', 1, 0, 1.0, 0.01, 25, 50, 3, 'Adaptive', ?)`
+            ).run(`bot_${crypto.randomUUID()}`, acc.user_id, mt5AccountId, sym, now);
+          }
+        }
+
+        const notif = createNotification(
+          acc.user_id,
+          'trade',
+          `Multi-Agent Fleet Launched (${uniqueSymbols.length} Symbols)`,
+          `Independent AI agents running on ${uniqueSymbols.join(', ')} (${acc.broker_name} #${acc.login}).`
+        );
+        emitToUser(acc.user_id, 'notification', notif);
+      });
+
+      await marketFeed.refreshIfStale();
+      const tradesOpened = await mt5Engine.evaluateActiveBots(acc.id);
+      const bots = db.prepare(`SELECT * FROM bot_configs WHERE mt5_account_id = ? ORDER BY created_at DESC`).all(acc.id);
+      res.status(201).json({ bots, tradesOpened, symbols: uniqueSymbols });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to launch multi-agent fleet.' });
     }
   });
 
@@ -659,8 +771,10 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         emitToUser(acc.user_id, 'notification', notif);
       });
 
+      await marketFeed.refreshIfStale();
+      const tradesOpened = await mt5Engine.evaluateActiveBots(acc.id);
       const bot = db.prepare(`SELECT * FROM bot_configs WHERE id = ?`).get(id);
-      res.status(201).json({ bot });
+      res.status(201).json({ bot, tradesOpened });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create bot.' });
     }
@@ -692,7 +806,12 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
       );
       emitToUser(bot.user_id, 'notification', notif);
     });
-    res.json({ is_enabled: next });
+    let tradesOpened = 0;
+    if (next === 1) {
+      await marketFeed.refreshIfStale();
+      tradesOpened = await mt5Engine.evaluateActiveBots(bot.mt5_account_id);
+    }
+    res.json({ is_enabled: next, tradesOpened });
   });
 
   app.delete('/api/bots/:id', requireAuth, async (req: AuthedRequest, res) => {

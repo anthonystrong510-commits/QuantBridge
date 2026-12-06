@@ -184,13 +184,59 @@ export function calcBollinger(values: number[], period = 20, mult = 2.1): { uppe
 
 // --- claude-trading-skills Risk-Based Position Sizer & Pre-Trade Discipline Gate ---
 
+export interface ContractSpec {
+  contractSize: number;
+  pipSize: number;
+  pipValuePerLot: number;
+  baseIsUsd: boolean;
+}
+
 export function getPipSize(symbol: string): number {
   const s = symbol.toUpperCase();
   if (s.includes('JPY')) return 0.01;
   if (s.includes('XAU') || s.includes('GOLD')) return 0.1;
-  if (s.includes('BTC') || s.includes('US100') || s.includes('NAS100') || s.includes('SPX')) return 1.0;
+  if (s.includes('XAG') || s.includes('SILVER')) return 0.01;
+  if (s.includes('BTC') || s.includes('US100') || s.includes('NAS100') || s.includes('SPX') || s.includes('US30')) return 1.0;
   if (s.includes('ETH') || s.includes('SOL') || s.includes('BNB')) return 0.1;
   return 0.0001;
+}
+
+export function getContractSpec(symbol: string, currentPrice = 1): ContractSpec {
+  const s = symbol.toUpperCase();
+  const pipSize = getPipSize(s);
+  if (s.includes('BTC')) {
+    return { contractSize: 1, pipSize, pipValuePerLot: 1.0, baseIsUsd: false };
+  }
+  if (s.includes('ETH') || s.includes('SOL') || s.includes('BNB')) {
+    return { contractSize: 10, pipSize, pipValuePerLot: 1.0, baseIsUsd: false };
+  }
+  if (s.includes('XRP')) {
+    return { contractSize: 1000, pipSize, pipValuePerLot: 0.1, baseIsUsd: false };
+  }
+  if (s.includes('XAU') || s.includes('GOLD')) {
+    return { contractSize: 100, pipSize, pipValuePerLot: 10.0, baseIsUsd: false };
+  }
+  if (s.includes('XAG') || s.includes('SILVER')) {
+    return { contractSize: 1000, pipSize, pipValuePerLot: 10.0, baseIsUsd: false };
+  }
+  if (s.includes('US100') || s.includes('NAS100') || s.includes('SPX') || s.includes('US30')) {
+    return { contractSize: 1, pipSize, pipValuePerLot: 1.0, baseIsUsd: false };
+  }
+  if (s.includes('JPY')) {
+    return {
+      contractSize: 100000,
+      pipSize,
+      pipValuePerLot: Number((1000 / Math.max(1, currentPrice)).toFixed(4)),
+      baseIsUsd: s.startsWith('USD'),
+    };
+  }
+  // Standard FX pairs
+  return {
+    contractSize: 100000,
+    pipSize,
+    pipValuePerLot: 10.0,
+    baseIsUsd: s.startsWith('USD'),
+  };
 }
 
 export function calculatePositionSize(params: {
@@ -202,13 +248,8 @@ export function calculatePositionSize(params: {
 }): number {
   const riskAmount = Math.max(10, params.equity * (Math.min(5, Math.max(0.1, params.riskPercent)) / 100));
   const slPips = Math.max(5, params.stopLossPips);
-  // Approximate $10 per standard lot per pip for FX, scaled cleanly for crypto/indices
-  const pipValuePerLot = params.symbol.includes('BTC')
-    ? 1.0
-    : params.symbol.includes('US100') || params.symbol.includes('SPX')
-      ? 1.0
-      : 10.0;
-  const rawLots = riskAmount / (slPips * pipValuePerLot);
+  const spec = getContractSpec(params.symbol, params.price);
+  const rawLots = riskAmount / (slPips * spec.pipValuePerLot);
   return Math.min(10.0, Math.max(0.01, Math.round(rawLots * 100) / 100));
 }
 

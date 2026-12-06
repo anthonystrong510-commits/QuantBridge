@@ -22,6 +22,8 @@ import {
   Play,
   Square,
   Cpu,
+  History,
+  Layers,
 } from 'lucide-react';
 import { apiFetch, getAuthToken, getWsBaseUrl, isNotFoundApiError, setAuthToken } from './api';
 import {
@@ -92,7 +94,9 @@ export default function App() {
   const [ticketVolume, setTicketVolume] = useState('0.10');
   const [ticketSl, setTicketSl] = useState('');
   const [ticketTp, setTicketTp] = useState('');
-  const [autoAiGlobal, setAutoAiGlobal] = useState(true);
+  const [autoAiScope, setAutoAiScope] = useState<'all' | 'multi' | 'single'>('multi');
+  const [selectedAiSymbols, setSelectedAiSymbols] = useState<string[]>(['BTCUSDT', 'EURUSD', 'XAUUSD']);
+  const [tradesLedgerTab, setTradesLedgerTab] = useState<'open' | 'history'>('open');
   const [ticketLoading, setTicketLoading] = useState(false);
   const [ticketMsg, setTicketMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -343,20 +347,40 @@ export default function App() {
     setTicketLoading(true);
     setTicketMsg(null);
     try {
-      const res = await apiFetch<{ is_enabled: number }>('/api/bots/auto-toggle', {
-        method: 'POST',
-        body: JSON.stringify({
-          mt5AccountId: targetAcc.id,
-          symbol: selectedSymbol,
-          isGlobal: autoAiGlobal,
-        }),
-      });
-      setTicketMsg({
-        type: 'ok',
-        text: res.is_enabled
-          ? `Autonomous AI started on ${autoAiGlobal ? 'all broker symbols' : selectedSymbol}.`
-          : `Autonomous AI stopped on ${autoAiGlobal ? 'all broker symbols' : selectedSymbol}.`,
-      });
+      if (autoAiScope === 'multi') {
+        if (selectedAiSymbols.length === 0) {
+          setTicketMsg({ type: 'err', text: 'Select at least one symbol for multi-agent execution.' });
+          setTicketLoading(false);
+          return;
+        }
+        const res = await apiFetch<{ tradesOpened: number; symbols: string[] }>('/api/bots/multi-agent', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: targetAcc.id,
+            symbols: selectedAiSymbols,
+          }),
+        });
+        setTicketMsg({
+          type: 'ok',
+          text: `${res.symbols.length} AI agents running (${res.symbols.join(', ')}) — ${res.tradesOpened} trade(s) opened.`,
+        });
+      } else {
+        const isGlobalMode = autoAiScope === 'all';
+        const res = await apiFetch<{ is_enabled: number; tradesOpened?: number }>('/api/bots/auto-toggle', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: targetAcc.id,
+            symbol: selectedSymbol,
+            isGlobal: isGlobalMode,
+          }),
+        });
+        setTicketMsg({
+          type: 'ok',
+          text: res.is_enabled
+            ? `Autonomous AI started (${isGlobalMode ? 'all symbols' : selectedSymbol}) — ${res.tradesOpened || 0} trade(s) opened.`
+            : `Autonomous AI stopped (${isGlobalMode ? 'all symbols' : selectedSymbol}).`,
+        });
+      }
       await fetchAllWorkspaceData();
     } catch (err) {
       setTicketMsg({ type: 'err', text: err instanceof Error ? err.message : 'AI toggle error.' });
@@ -365,8 +389,18 @@ export default function App() {
     }
   };
 
+  const handleStopBotFromTicket = async (botId: string) => {
+    await apiFetch(`/api/bots/${botId}/toggle`, { method: 'POST' });
+    await fetchAllWorkspaceData();
+  };
+
   const handleCloseTrade = async (tradeId: string) => {
     await apiFetch(`/api/trades/${tradeId}/close`, { method: 'POST' });
+    await fetchAllWorkspaceData();
+  };
+
+  const handleCloseAllTrades = async () => {
+    await apiFetch('/api/trades/close-all', { method: 'POST', body: JSON.stringify({}) });
     await fetchAllWorkspaceData();
   };
 
@@ -413,18 +447,31 @@ export default function App() {
   }, [selectedTicketAccount, ticks]);
 
   const activeAutoAiTicketBot = useMemo(() => {
-    if (!selectedTicketAccount) return undefined;
-    const targetSym = autoAiGlobal ? '*' : selectedSymbol;
+    if (!selectedTicketAccount || autoAiScope === 'multi') return undefined;
+    const targetSym = autoAiScope === 'all' ? '*' : selectedSymbol;
     return bots.find(
       (b) => b.mt5_account_id === selectedTicketAccount.id && b.strategy_id === 'auto_ai' && b.symbol === targetSym
     );
-  }, [selectedTicketAccount, bots, autoAiGlobal, selectedSymbol]);
+  }, [selectedTicketAccount, bots, autoAiScope, selectedSymbol]);
+
+  const runningAccountAgents = useMemo(() => {
+    if (!selectedTicketAccount) return [];
+    return bots.filter((b) => b.mt5_account_id === selectedTicketAccount.id && b.is_enabled === 1);
+  }, [selectedTicketAccount, bots]);
 
   const totalEquity = useMemo(() => accounts.reduce((s, a) => s + a.equity, 0), [accounts]);
   const totalBalance = useMemo(() => accounts.reduce((s, a) => s + a.balance, 0), [accounts]);
+  const totalUsedMargin = useMemo(() => accounts.reduce((s, a) => s + a.margin, 0), [accounts]);
   const totalFreeMargin = useMemo(() => accounts.reduce((s, a) => s + a.free_margin, 0), [accounts]);
   const openTrades = useMemo(() => trades.filter((t) => t.status === 'OPEN'), [trades]);
+  const closedTrades = useMemo(() => trades.filter((t) => t.status === 'CLOSED'), [trades]);
   const floatingPnl = useMemo(() => openTrades.reduce((s, t) => s + t.profit, 0), [openTrades]);
+  const realizedPnl = useMemo(() => closedTrades.reduce((s, t) => s + t.profit, 0), [closedTrades]);
+  const closedWinRate = useMemo(() => {
+    if (closedTrades.length === 0) return 0;
+    const wins = closedTrades.filter((t) => t.profit > 0).length;
+    return Math.round((wins / closedTrades.length) * 100);
+  }, [closedTrades]);
   const unreadCount = useMemo(() => notifications.filter((n) => n.is_read === 0).length, [notifications]);
 
   if (booting) {
@@ -670,37 +717,48 @@ export default function App() {
             <>
               {/* Top Balance & Allocation Strip (matching reference top card row) */}
               <section className="bg-[#111827] border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 flex-1">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-5 flex-1">
                     <div>
-                      <div className="text-xs text-slate-400">Total MT5 Equity</div>
-                      <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-white mt-1">
-                        ${totalEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      <div className="text-xs text-slate-400">Available Balance (Free Margin)</div>
+                      <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-white mt-1">
+                        ${totalFreeMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                        Used Margin: ${totalUsedMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
                     </div>
                     <div>
-                      <div className="text-xs text-slate-400">Free Margin</div>
-                      <div className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-100 mt-1">
-                        ${totalFreeMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      <div className="text-xs text-slate-400">Live MT5 Equity</div>
+                      <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-400 mt-1">
+                        ${totalEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                        Settled Balance: ${totalBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
                     </div>
                     <div>
                       <div className="text-xs text-slate-400">Floating P&L ({openTrades.length} Open)</div>
                       <div
-                        className={`text-2xl sm:text-3xl font-bold font-mono tabular-nums mt-1 ${
+                        className={`text-xl sm:text-2xl font-bold font-mono tabular-nums mt-1 ${
                           floatingPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
                         }`}
                       >
                         {floatingPnl >= 0 ? '+' : ''}$
                         {floatingPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
+                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                        Realized: {realizedPnl >= 0 ? '+' : ''}${realizedPnl.toFixed(2)} ({closedTrades.length} closed)
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="text-xs text-slate-400 sm:text-right">
-                    <div>Balance ${totalBalance.toLocaleString(undefined, { minimumFractionDigits: 2 })}</div>
-                    <div className="text-emerald-400 font-medium mt-0.5">
-                      {bots.filter((b) => b.is_enabled === 1).length} Automated Bots Active
+                    <div>
+                      <div className="text-xs text-slate-400">Active AI Agents</div>
+                      <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-white mt-1">
+                        {bots.filter((b) => b.is_enabled === 1).length} Running
+                      </div>
+                      <div className="text-[11px] text-emerald-400 mt-0.5">
+                        Win Rate: {closedWinRate}% ({closedTrades.length} history)
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -884,28 +942,95 @@ export default function App() {
                         </>
                       ) : (
                         <>
-                          <div className="flex items-center gap-1.5 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+                          <div className="grid grid-cols-3 gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
                             <button
                               type="button"
-                              onClick={() => setAutoAiGlobal(true)}
-                              className={`flex-1 py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                                autoAiGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                              onClick={() => setAutoAiScope('multi')}
+                              className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                                autoAiScope === 'multi' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                               }`}
                             >
-                              All Broker Symbols
+                              Multi-Agent
                             </button>
                             <button
                               type="button"
-                              onClick={() => setAutoAiGlobal(false)}
-                              className={`flex-1 py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                                !autoAiGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                              onClick={() => setAutoAiScope('all')}
+                              className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                                autoAiScope === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                               }`}
                             >
-                              Single Symbol
+                              All Symbols
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAutoAiScope('single')}
+                              className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors cursor-pointer ${
+                                autoAiScope === 'single' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Single
                             </button>
                           </div>
 
-                          {!autoAiGlobal && (
+                          {autoAiScope === 'multi' && (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="text-slate-400 flex items-center gap-1.5">
+                                  <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                                  Select Symbols ({selectedAiSymbols.length} selected)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSelectedAiSymbols(
+                                      selectedAiSymbols.length >= 6
+                                        ? ['BTCUSDT', 'EURUSD']
+                                        : ticketTicks.slice(0, 6).map((t) => t.symbol)
+                                    )
+                                  }
+                                  className="text-[11px] text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                                >
+                                  {selectedAiSymbols.length >= 6 ? 'Reset' : 'Select Top 6'}
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                                {ticketTicks.map((t) => {
+                                  const checked = selectedAiSymbols.includes(t.symbol);
+                                  const activeAgent = bots.some(
+                                    (b) =>
+                                      b.mt5_account_id === selectedTicketAccount?.id &&
+                                      b.symbol === t.symbol &&
+                                      b.is_enabled === 1
+                                  );
+                                  return (
+                                    <button
+                                      key={t.symbol}
+                                      type="button"
+                                      onClick={() =>
+                                        setSelectedAiSymbols((prev) =>
+                                          prev.includes(t.symbol)
+                                            ? prev.filter((s) => s !== t.symbol)
+                                            : [...prev, t.symbol]
+                                        )
+                                      }
+                                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-mono text-left transition-colors cursor-pointer flex items-center justify-between ${
+                                        checked
+                                          ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
+                                          : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700'
+                                      }`}
+                                    >
+                                      <span className="truncate">{t.symbol}</span>
+                                      {activeAgent && (
+                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {autoAiScope === 'single' && (
                             <div>
                               <label className="block text-xs text-slate-400 mb-1">Target Symbol</label>
                               <select
@@ -922,26 +1047,37 @@ export default function App() {
                             </div>
                           )}
 
-                          <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-2 text-xs">
-                            <div className="flex items-center gap-2 font-medium text-white">
-                              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-                              <span>Autonomous AI Decisions</span>
+                          <div className="p-3 rounded-xl bg-[#0B0F17] border border-slate-800 space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="flex items-center gap-1.5 font-medium text-white">
+                                <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                                Autonomous AI Engine
+                              </span>
+                              <span className="text-[11px] font-mono text-emerald-400">
+                                {runningAccountAgents.length} active
+                              </span>
                             </div>
-                            <div className="flex items-center justify-between text-slate-400">
-                              <span>Algorithm</span>
-                              <span className="text-emerald-400">Auto-Best Selection</span>
+                            <div className="flex items-center justify-between text-slate-400 text-[11px]">
+                              <span>Auto Strategy + Lot + ATR SL/TP</span>
+                              <span className="font-mono text-slate-200">5 Engines</span>
                             </div>
-                            <div className="flex items-center justify-between text-slate-400">
-                              <span>Lot Sizing</span>
-                              <span className="text-slate-200 font-mono">AI Equity-Scaled</span>
-                            </div>
-                            <div className="flex items-center justify-between text-slate-400">
-                              <span>SL & TP</span>
-                              <span className="text-slate-200 font-mono">Dynamic ATR</span>
-                            </div>
-                            {activeAutoAiTicketBot?.last_signal && (
-                              <div className="pt-1.5 border-t border-slate-800/80 text-[11px] text-slate-400 truncate">
-                                Last: {activeAutoAiTicketBot.last_signal}
+                            {runningAccountAgents.length > 0 && (
+                              <div className="pt-1.5 border-t border-slate-800/80 space-y-1 max-h-24 overflow-y-auto">
+                                {runningAccountAgents.slice(0, 5).map((agent) => (
+                                  <div key={agent.id} className="flex items-center justify-between text-[11px]">
+                                    <span className="font-mono text-emerald-300 truncate max-w-[175px]">
+                                      {agent.symbol === '*' ? 'All Symbols' : agent.symbol}
+                                      {agent.last_signal ? ` · ${agent.last_signal.split(']')[0].split('[')[1] || 'AI'}` : ''}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStopBotFromTicket(agent.id)}
+                                      className="text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                                    >
+                                      Stop
+                                    </button>
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </div>
@@ -979,10 +1115,12 @@ export default function App() {
                                 : accounts.length === 0
                                   ? 'Connect MT5 Account First'
                                   : ticketLoading
-                                    ? 'Updating AI Engine...'
-                                    : activeAutoAiTicketBot?.is_enabled === 1
-                                      ? `Stop Auto AI (${autoAiGlobal ? 'All Symbols' : selectedSymbol})`
-                                      : `Run Auto AI (${autoAiGlobal ? 'All Symbols' : selectedSymbol})`}
+                                    ? 'Launching AI Agents...'
+                                    : autoAiScope === 'multi'
+                                      ? `Run ${selectedAiSymbols.length} AI Agents`
+                                      : activeAutoAiTicketBot?.is_enabled === 1
+                                        ? `Stop Auto AI (${autoAiScope === 'all' ? 'All Symbols' : selectedSymbol})`
+                                        : `Run Auto AI (${autoAiScope === 'all' ? 'All Symbols' : selectedSymbol})`}
                             </span>
                           </button>
                         </>
@@ -1107,8 +1245,31 @@ export default function App() {
                           <div className="text-xs font-mono text-slate-400">
                             {acc.server} · #{acc.login}
                           </div>
-                          <div className="text-lg font-bold font-mono tabular-nums text-white">
-                            ${acc.equity.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div>
+                              <div className="text-[11px] text-slate-400">Available</div>
+                              <div className="text-base font-bold font-mono tabular-nums text-white">
+                                ${acc.free_margin.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-400">Live Equity</div>
+                              <div className="text-base font-bold font-mono tabular-nums text-emerald-400">
+                                ${acc.equity.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-400">Balance</div>
+                              <div className="text-xs font-mono tabular-nums text-slate-200">
+                                ${acc.balance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-400">Used Margin</div>
+                              <div className="text-xs font-mono tabular-nums text-amber-300">
+                                ${acc.margin.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </div>
+                            </div>
                           </div>
                           <div className="pt-2 border-t border-slate-700/60 flex items-center justify-between text-[11px]">
                             <span className="text-slate-400">1:{acc.leverage} · {acc.currency}</span>
@@ -1139,15 +1300,118 @@ export default function App() {
                 </button>
               </section>
 
-              {/* Real-Time Open Positions Table */}
+              {/* Real-Time Open Positions & Closed Trade History Ledger */}
               <section className="bg-[#111827] border border-slate-800 rounded-2xl overflow-hidden">
-                <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-white">Real-Time Open Trades</h3>
-                  <span className="text-xs font-mono text-slate-400">{openTrades.length} active</span>
+                <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTradesLedgerTab('open')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        tradesLedgerTab === 'open'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[#0B0F17] text-slate-400 hover:text-white border border-slate-800'
+                      }`}
+                    >
+                      Open Positions ({openTrades.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTradesLedgerTab('history')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        tradesLedgerTab === 'history'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[#0B0F17] text-slate-400 hover:text-white border border-slate-800'
+                      }`}
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      <span>Trade History ({closedTrades.length})</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-4 text-xs">
+                    <span className="text-slate-400 font-mono">
+                      Realized:{' '}
+                      <strong className={realizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {realizedPnl >= 0 ? '+' : ''}${realizedPnl.toFixed(2)}
+                      </strong>
+                    </span>
+                    {tradesLedgerTab === 'open' && openTrades.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleCloseAllTrades}
+                        className="px-3 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-600 border border-rose-800 text-rose-200 hover:text-white text-xs font-medium cursor-pointer"
+                      >
+                        Close All ({openTrades.length})
+                      </button>
+                    )}
+                  </div>
                 </div>
-                {openTrades.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-400">
-                    No open positions. Execute a manual MT5 trade or enable an algorithmic bot above.
+
+                {tradesLedgerTab === 'open' ? (
+                  openTrades.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      No open positions right now. Execute a Buy/Sell order or launch Autonomous AI agents above.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#0B0F17] text-slate-400 border-b border-slate-800">
+                          <tr>
+                            <th className="py-2.5 px-4 font-medium">Ticket</th>
+                            <th className="py-2.5 px-4 font-medium">Symbol</th>
+                            <th className="py-2.5 px-4 font-medium">Side</th>
+                            <th className="py-2.5 px-4 font-medium">Agent / Strategy</th>
+                            <th className="py-2.5 px-4 font-medium text-right">Lots</th>
+                            <th className="py-2.5 px-4 font-medium text-right">Entry</th>
+                            <th className="py-2.5 px-4 font-medium text-right">Mark</th>
+                            <th className="py-2.5 px-4 font-medium text-right">SL / TP</th>
+                            <th className="py-2.5 px-4 font-medium text-right">Live P&L</th>
+                            <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {openTrades.map((t) => (
+                            <tr key={t.id} className="hover:bg-slate-800/30">
+                              <td className="py-2.5 px-4 font-mono text-slate-400">#{t.ticket_id}</td>
+                              <td className="py-2.5 px-4 font-semibold text-white">{t.symbol}</td>
+                              <td className={`py-2.5 px-4 font-semibold ${t.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {t.side}
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-300 font-mono text-[11px]">
+                                {t.strategy_id || 'manual'}
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">{t.volume}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">{t.open_price}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-white">{t.current_price}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[11px] text-slate-400">
+                                {t.sl ?? '—'} / {t.tp ?? '—'}
+                              </td>
+                              <td
+                                className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
+                                  t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {t.profit >= 0 ? '+' : ''}${t.profit.toFixed(2)}
+                              </td>
+                              <td className="py-2.5 px-4 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCloseTrade(t.id)}
+                                  className="px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-600 border border-rose-800 text-rose-200 hover:text-white text-[11px] cursor-pointer"
+                                >
+                                  Close
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )
+                ) : closedTrades.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No closed trade history yet. Closed positions and hit SL/TP executions will appear here with realized P&L.
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -1157,24 +1421,31 @@ export default function App() {
                           <th className="py-2.5 px-4 font-medium">Ticket</th>
                           <th className="py-2.5 px-4 font-medium">Symbol</th>
                           <th className="py-2.5 px-4 font-medium">Side</th>
-                          <th className="py-2.5 px-4 font-medium text-right">Volume</th>
-                          <th className="py-2.5 px-4 font-medium text-right">Open Price</th>
-                          <th className="py-2.5 px-4 font-medium text-right">Mark Price</th>
-                          <th className="py-2.5 px-4 font-medium text-right">Live P&L</th>
-                          <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                          <th className="py-2.5 px-4 font-medium">Agent / Strategy</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Lots</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Entry → Exit</th>
+                          <th className="py-2.5 px-4 font-medium text-right">Realized P&L</th>
+                          <th className="py-2.5 px-4 font-medium">Closed At</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/70">
-                        {openTrades.map((t) => (
+                        {closedTrades.map((t) => (
                           <tr key={t.id} className="hover:bg-slate-800/30">
                             <td className="py-2.5 px-4 font-mono text-slate-400">#{t.ticket_id}</td>
                             <td className="py-2.5 px-4 font-semibold text-white">{t.symbol}</td>
                             <td className={`py-2.5 px-4 font-semibold ${t.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
                               {t.side}
                             </td>
+                            <td className="py-2.5 px-4 text-slate-300 font-mono text-[11px]">
+                              <div>{t.strategy_id || 'manual'}</div>
+                              {t.signal_reason && (
+                                <div className="text-[10px] text-slate-500 truncate max-w-[190px]">{t.signal_reason}</div>
+                              )}
+                            </td>
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-200">{t.volume}</td>
-                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">{t.open_price}</td>
-                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-white">{t.current_price}</td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-300">
+                              {t.open_price} → {t.close_price ?? t.current_price}
+                            </td>
                             <td
                               className={`py-2.5 px-4 text-right font-mono tabular-nums font-semibold ${
                                 t.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -1182,14 +1453,8 @@ export default function App() {
                             >
                               {t.profit >= 0 ? '+' : ''}${t.profit.toFixed(2)}
                             </td>
-                            <td className="py-2.5 px-4 text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleCloseTrade(t.id)}
-                                className="px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-600 border border-rose-800 text-rose-200 hover:text-white text-[11px] cursor-pointer"
-                              >
-                                Close
-                              </button>
+                            <td className="py-2.5 px-4 text-slate-400 font-mono text-[11px]">
+                              {t.closed_at ? new Date(t.closed_at).toLocaleString() : '—'}
                             </td>
                           </tr>
                         ))}

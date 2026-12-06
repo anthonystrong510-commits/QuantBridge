@@ -12,6 +12,8 @@ import {
   Play,
   Square,
   Cpu,
+  History,
+  Layers,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { SparklineChart } from './Charts';
@@ -56,9 +58,12 @@ export function BotsAndMt5View({
 }: BotsAndMt5ViewProps) {
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accounts[0]?.id || '');
   const [botSymbol, setBotSymbol] = useState('BTCUSDT');
-  const [isGlobal, setIsGlobal] = useState(true);
+  const [aiScope, setAiScope] = useState<'all' | 'multi' | 'single'>('multi');
+  const [selectedMultiSymbols, setSelectedMultiSymbols] = useState<string[]>(['BTCUSDT', 'ETHUSDT', 'EURUSD', 'XAUUSD']);
+  const [mt5TradesTab, setMt5TradesTab] = useState<'open' | 'history'>('open');
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [togglingAi, setTogglingAi] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // Optional advanced custom bot override
   const [showCustomForm, setShowCustomForm] = useState(false);
@@ -71,6 +76,8 @@ export function BotsAndMt5View({
 
   const isSubscribed = user.role === 'admin' || user.subscription_status === 'active';
   const activeAccount = accounts.find((a) => a.id === selectedAccountId) || accounts[0];
+  const openTrades = useMemo(() => trades.filter((t) => t.status === 'OPEN'), [trades]);
+  const closedTrades = useMemo(() => trades.filter((t) => t.status === 'CLOSED'), [trades]);
 
   const brokerSymbols = useMemo(() => {
     const synced = parseAccountSymbols(activeAccount);
@@ -81,12 +88,12 @@ export function BotsAndMt5View({
   }, [activeAccount, ticks]);
 
   const activeAutoAiBot = useMemo(() => {
-    if (!activeAccount) return undefined;
-    const targetSym = isGlobal ? '*' : botSymbol;
+    if (!activeAccount || aiScope === 'multi') return undefined;
+    const targetSym = aiScope === 'all' ? '*' : botSymbol;
     return bots.find(
       (b) => b.mt5_account_id === activeAccount.id && b.strategy_id === 'auto_ai' && b.symbol === targetSym
     );
-  }, [activeAccount, bots, isGlobal, botSymbol]);
+  }, [activeAccount, bots, aiScope, botSymbol]);
 
   const handleToggleMt5Connection = async (id: string) => {
     await apiFetch(`/api/mt5/${id}/toggle-connection`, { method: 'POST' });
@@ -117,15 +124,41 @@ export function BotsAndMt5View({
     }
     setTogglingAi(true);
     setError(null);
+    setStatusMsg(null);
     try {
-      await apiFetch('/api/bots/auto-toggle', {
-        method: 'POST',
-        body: JSON.stringify({
-          mt5AccountId: activeAccount.id,
-          symbol: targetSym || botSymbol,
-          isGlobal: globalOverride !== undefined ? globalOverride : isGlobal,
-        }),
-      });
+      if (aiScope === 'multi' && targetSym === undefined && globalOverride === undefined) {
+        if (selectedMultiSymbols.length === 0) {
+          setError('Select at least one symbol for multi-agent trading.');
+          setTogglingAi(false);
+          return;
+        }
+        const res = await apiFetch<{ symbols: string[]; tradesOpened: number }>('/api/bots/multi-agent', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: activeAccount.id,
+            symbols: selectedMultiSymbols,
+          }),
+        });
+        setStatusMsg(
+          `${res.symbols.length} independent AI agents running (${res.symbols.join(', ')}) — ${res.tradesOpened} trade(s) opened.`
+        );
+      } else {
+        const useGlobal = globalOverride !== undefined ? globalOverride : aiScope === 'all';
+        const sym = targetSym || botSymbol;
+        const res = await apiFetch<{ is_enabled: number; tradesOpened?: number }>('/api/bots/auto-toggle', {
+          method: 'POST',
+          body: JSON.stringify({
+            mt5AccountId: activeAccount.id,
+            symbol: sym,
+            isGlobal: useGlobal,
+          }),
+        });
+        setStatusMsg(
+          res.is_enabled
+            ? `AI Agent started on ${useGlobal ? 'all symbols' : sym} — ${res.tradesOpened || 0} trade(s) opened.`
+            : `AI Agent stopped on ${useGlobal ? 'all symbols' : sym}.`
+        );
+      }
       onRefreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to toggle Autonomous AI.');
@@ -152,7 +185,7 @@ export function BotsAndMt5View({
         body: JSON.stringify({
           mt5AccountId: activeAccount.id,
           symbol: botSymbol,
-          isGlobal,
+          isGlobal: aiScope === 'all',
           strategyId,
           riskPercent: Number(riskPercent),
           stopLossPips: Number(stopLossPips),
@@ -183,6 +216,11 @@ export function BotsAndMt5View({
 
   const handleCloseTrade = async (tradeId: string) => {
     await apiFetch(`/api/trades/${tradeId}/close`, { method: 'POST' });
+    onRefreshAll();
+  };
+
+  const handleCloseAllTrades = async () => {
+    await apiFetch('/api/trades/close-all', { method: 'POST', body: JSON.stringify({}) });
     onRefreshAll();
   };
 
@@ -253,11 +291,11 @@ export function BotsAndMt5View({
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-800/80 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80 text-xs">
                     <div>
-                      <div className="text-slate-400">Balance</div>
+                      <div className="text-slate-400">Available</div>
                       <div className="font-mono tabular-nums text-white font-semibold mt-0.5">
-                        ${acc.balance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        ${acc.free_margin.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                       </div>
                     </div>
                     <div>
@@ -267,9 +305,15 @@ export function BotsAndMt5View({
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-400">Free Margin</div>
+                      <div className="text-slate-400">Balance</div>
                       <div className="font-mono tabular-nums text-slate-200 font-semibold mt-0.5">
-                        ${acc.free_margin.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        ${acc.balance.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Margin</div>
+                      <div className="font-mono tabular-nums text-amber-300 font-semibold mt-0.5">
+                        ${acc.margin.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                       </div>
                     </div>
                   </div>
@@ -313,6 +357,7 @@ export function BotsAndMt5View({
                   <th className="py-3 px-4 font-medium text-right">Ask</th>
                   <th className="py-3 px-4 font-medium text-right">24h Change</th>
                   <th className="py-3 px-4 font-medium w-28">Trend</th>
+                  <th className="py-3 px-4 font-medium text-right">Open Pos</th>
                   <th className="py-3 px-4 font-medium text-right">Auto AI</th>
                 </tr>
               </thead>
@@ -325,6 +370,8 @@ export function BotsAndMt5View({
                       (b.symbol === t.symbol || b.is_global === 1) &&
                       (!activeAccount || b.mt5_account_id === activeAccount.id)
                   );
+                  const symOpen = openTrades.filter((tr) => tr.symbol === t.symbol);
+                  const symPnl = symOpen.reduce((s, tr) => s + tr.profit, 0);
                   return (
                     <tr key={t.symbol} className="hover:bg-slate-800/30">
                       <td className="py-3 px-4">
@@ -355,6 +402,15 @@ export function BotsAndMt5View({
                       <td className="py-2 px-4">
                         <SparklineChart data={t.sparkline} positive={t.change24hPct >= 0} height={28} />
                       </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[11px]">
+                        {symOpen.length > 0 ? (
+                          <span className={symPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            {symOpen.length} · {symPnl >= 0 ? '+' : ''}${symPnl.toFixed(2)}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-right">
                         <button
                           type="button"
@@ -378,17 +434,49 @@ export function BotsAndMt5View({
           </div>
         </div>
 
-        {/* Open & Recent Trades */}
+        {/* Open Positions & Closed Trade History */}
         <div className="bg-[#111827] border border-slate-800 rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-            <h3 className="text-base font-semibold text-white">Real-Time MT5 Orders & Positions</h3>
-            <span className="text-xs font-mono text-slate-400">
-              {trades.filter((t) => t.status === 'OPEN').length} open positions
-            </span>
+          <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMt5TradesTab('open')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                  mt5TradesTab === 'open'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[#0B0F17] text-slate-400 border border-slate-800'
+                }`}
+              >
+                Open Positions ({openTrades.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMt5TradesTab('history')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 ${
+                  mt5TradesTab === 'history'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[#0B0F17] text-slate-400 border border-slate-800'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Trade History ({closedTrades.length})</span>
+              </button>
+            </div>
+            {mt5TradesTab === 'open' && openTrades.length > 0 && (
+              <button
+                type="button"
+                onClick={handleCloseAllTrades}
+                className="px-3 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-600 border border-rose-800 text-rose-200 hover:text-white text-xs cursor-pointer"
+              >
+                Close All ({openTrades.length})
+              </button>
+            )}
           </div>
-          {trades.length === 0 ? (
+          {(mt5TradesTab === 'open' ? openTrades : closedTrades).length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400">
-              No trades executed yet. Use the Buy/Sell terminal or start Autonomous AI trading.
+              {mt5TradesTab === 'open'
+                ? 'No open positions yet. Run AI agents on symbols above or execute from Trading Terminal.'
+                : 'No closed trade history yet.'}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -398,22 +486,27 @@ export function BotsAndMt5View({
                     <th className="py-3 px-4 font-medium">Ticket</th>
                     <th className="py-3 px-4 font-medium">Symbol</th>
                     <th className="py-3 px-4 font-medium">Side</th>
+                    <th className="py-3 px-4 font-medium">Strategy</th>
                     <th className="py-3 px-4 font-medium text-right">Volume</th>
                     <th className="py-3 px-4 font-medium text-right">Open</th>
-                    <th className="py-3 px-4 font-medium text-right">Current</th>
+                    <th className="py-3 px-4 font-medium text-right">
+                      {mt5TradesTab === 'open' ? 'Mark' : 'Exit'}
+                    </th>
                     <th className="py-3 px-4 font-medium text-right">P&L</th>
-                    <th className="py-3 px-4 font-medium">Status</th>
-                    <th className="py-3 px-4 font-medium text-right">Action</th>
+                    <th className="py-3 px-4 font-medium text-right">
+                      {mt5TradesTab === 'open' ? 'Action' : 'Closed'}
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {trades.slice(0, 30).map((t) => (
+                  {(mt5TradesTab === 'open' ? openTrades : closedTrades).slice(0, 50).map((t) => (
                     <tr key={t.id} className="hover:bg-slate-800/30">
                       <td className="py-3 px-4 font-mono text-slate-400">#{t.ticket_id}</td>
                       <td className="py-3 px-4 font-semibold text-white">{t.symbol}</td>
                       <td className={`py-3 px-4 font-semibold ${t.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {t.side}
                       </td>
+                      <td className="py-3 px-4 font-mono text-[11px] text-slate-300">{t.strategy_id || 'manual'}</td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">{t.volume}</td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">{t.open_price}</td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
@@ -426,13 +519,8 @@ export function BotsAndMt5View({
                       >
                         {t.profit >= 0 ? '+' : ''}${t.profit.toFixed(2)}
                       </td>
-                      <td className="py-3 px-4">
-                        <span className={t.status === 'OPEN' ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
-                          {t.status}
-                        </span>
-                      </td>
                       <td className="py-3 px-4 text-right">
-                        {t.status === 'OPEN' && (
+                        {t.status === 'OPEN' ? (
                           <button
                             type="button"
                             onClick={() => handleCloseTrade(t.id)}
@@ -440,6 +528,10 @@ export function BotsAndMt5View({
                           >
                             Close
                           </button>
+                        ) : (
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {t.closed_at ? new Date(t.closed_at).toLocaleTimeString() : 'Closed'}
+                          </span>
                         )}
                       </td>
                     </tr>
@@ -490,6 +582,12 @@ export function BotsAndMt5View({
               </div>
             )}
 
+            {statusMsg && (
+              <div className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800 text-xs text-emerald-200">
+                {statusMsg}
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1.5">Target MT5 Account</label>
               <select
@@ -502,35 +600,91 @@ export function BotsAndMt5View({
                 ) : (
                   accounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.broker_name} #{a.login} (${a.equity.toLocaleString()})
+                      {a.broker_name} #{a.login} (Avail ${a.free_margin.toLocaleString()})
                     </option>
                   ))
                 )}
               </select>
             </div>
 
-            <div className="flex items-center gap-2 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
               <button
                 type="button"
-                onClick={() => setIsGlobal(true)}
-                className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                  isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                onClick={() => setAiScope('multi')}
+                className={`py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  aiScope === 'multi' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                All Broker Symbols
+                Multi-Agent
               </button>
               <button
                 type="button"
-                onClick={() => setIsGlobal(false)}
-                className={`flex-1 py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                  !isGlobal ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                onClick={() => setAiScope('all')}
+                className={`py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  aiScope === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Single Symbol
+                All Symbols
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiScope('single')}
+                className={`py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  aiScope === 'single' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Single
               </button>
             </div>
 
-            {!isGlobal && (
+            {aiScope === 'multi' && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-300 font-medium flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                    Select Multiple Symbols ({selectedMultiSymbols.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedMultiSymbols(
+                        selectedMultiSymbols.length >= 6
+                          ? ['BTCUSDT', 'EURUSD']
+                          : brokerSymbols.slice(0, 6).map((t) => t.symbol)
+                      )
+                    }
+                    className="text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  >
+                    {selectedMultiSymbols.length >= 6 ? 'Reset' : 'Select Top 6'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 max-h-40 overflow-y-auto">
+                  {brokerSymbols.map((t) => {
+                    const checked = selectedMultiSymbols.includes(t.symbol);
+                    return (
+                      <button
+                        key={t.symbol}
+                        type="button"
+                        onClick={() =>
+                          setSelectedMultiSymbols((prev) =>
+                            prev.includes(t.symbol) ? prev.filter((s) => s !== t.symbol) : [...prev, t.symbol]
+                          )
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono text-left cursor-pointer ${
+                          checked
+                            ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
+                            : 'bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        {t.symbol}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {aiScope === 'single' && (
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">Symbol</label>
                 <select
@@ -554,7 +708,7 @@ export function BotsAndMt5View({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">Position Sizing (Lots)</span>
-                <span className="text-white font-mono">AI Equity & Confidence</span>
+                <span className="text-white font-mono">AI Equity & Margin-Safe</span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">Stop Loss & Take Profit</span>
@@ -579,10 +733,12 @@ export function BotsAndMt5View({
                   : accounts.length === 0
                     ? 'Connect MT5 Broker First'
                     : togglingAi
-                      ? 'Updating Engine...'
-                      : autoAiRunning
-                        ? `Stop Auto AI (${isGlobal ? 'All Symbols' : botSymbol})`
-                        : `Run Auto AI (${isGlobal ? 'All Symbols' : botSymbol})`}
+                      ? 'Launching AI Agents...'
+                      : aiScope === 'multi'
+                        ? `Run ${selectedMultiSymbols.length} Independent AI Agents`
+                        : autoAiRunning
+                          ? `Stop Auto AI (${aiScope === 'all' ? 'All Symbols' : botSymbol})`
+                          : `Run Auto AI (${aiScope === 'all' ? 'All Symbols' : botSymbol})`}
               </span>
             </button>
 
@@ -683,18 +839,29 @@ export function BotsAndMt5View({
                   const strat = strategies.find((s) => s.id === b.strategy_id);
                   const active = b.is_enabled === 1;
                   const isAutoAi = b.strategy_id === 'auto_ai';
+                  const botOpen = openTrades.filter((t) => t.bot_id === b.id);
+                  const botPnl = botOpen.reduce((s, t) => s + t.profit, 0);
                   return (
                     <div
                       key={b.id}
                       className="p-4 rounded-xl bg-[#0B0F17] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
                       <div className="space-y-1 min-w-0">
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-white">
                             {b.is_global || b.symbol === '*' ? 'All Broker Symbols' : b.symbol}
                           </span>
                           <span className="text-xs text-slate-500">·</span>
                           <span className="text-xs text-emerald-400">{strat?.name || b.strategy_id}</span>
+                          {botOpen.length > 0 && (
+                            <span
+                              className={`text-[11px] font-mono tabular-nums ${
+                                botPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              ({botOpen.length} open · {botPnl >= 0 ? '+' : ''}${botPnl.toFixed(2)})
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-400 font-mono">
                           {isAutoAi

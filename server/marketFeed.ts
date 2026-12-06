@@ -102,11 +102,23 @@ class MarketFeedService {
     }
   }
 
+  private lastOnDemandPulse = 0;
+
   public start(): void {
     this.connectBinanceStream();
     this.fetchRealSpotBaselines();
     this.fxInterval = setInterval(() => this.fetchRealSpotBaselines(), 30_000);
     this.pulseInterval = setInterval(() => this.pulseMarketTicks(), 1200);
+  }
+
+  public async refreshIfStale(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastOnDemandPulse < 1500) return;
+    this.lastOnDemandPulse = now;
+    if (!this.pulseInterval) {
+      await this.fetchRealSpotBaselines().catch(() => undefined);
+      this.pulseMarketTicks();
+    }
   }
 
   public stop(): void {
