@@ -1,6 +1,31 @@
 import { auth } from './firebase';
 
+const VAULT_STORAGE_KEY = 'qb_serverless_vault';
+
+function readVaultString(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage.getItem(VAULT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeVaultString(value: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (value) {
+      window.localStorage.setItem(VAULT_STORAGE_KEY, value);
+    } else {
+      window.localStorage.removeItem(VAULT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota / privacy mode failures
+  }
+}
+
 let inMemoryToken: string | null = null;
+let inMemoryVault: string | null = readVaultString();
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -31,6 +56,10 @@ export function getWsBaseUrl(): string {
 
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
+  if (!token) {
+    inMemoryVault = null;
+    writeVaultString(null);
+  }
 }
 
 export function getAuthToken(): string | null {
@@ -44,6 +73,9 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+  if (inMemoryVault && !headers.has('X-QB-Vault')) {
+    headers.set('X-QB-Vault', inMemoryVault);
   }
   if (auth.currentUser && !headers.has('X-Firebase-Token')) {
     try {
@@ -63,6 +95,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     headers,
     credentials: 'include',
   });
+
+  const nextVault = response.headers.get('X-QB-Vault');
+  if (nextVault) {
+    inMemoryVault = nextVault;
+    writeVaultString(nextVault);
+  }
 
   const text = await response.text();
   let data: unknown = {};

@@ -3,13 +3,18 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import {
+  captureDeletesBeforeRun,
+  flushSupabaseSync,
+  hydrateFromSupabase,
+  isSupabaseConfigured,
+  seedAllTablesToSupabaseIfEmpty,
+  trackSqliteMutation,
+} from './supabaseStore';
 
 function getRuntimeRequire(): NodeRequire {
   if (typeof require === 'function') {
     return require;
-  }
-  if (typeof import.meta !== 'undefined' && import.meta.url) {
-    return createRequire(import.meta.url);
   }
   return createRequire(path.resolve(process.cwd(), 'package.json'));
 }
@@ -240,16 +245,20 @@ let openPromise: Promise<SqliteDatabaseLike> | null = null;
 let initDone = false;
 
 async function openSqliteAtPath(dbPath: string): Promise<SqliteDatabaseLike> {
-  const req = getRuntimeRequire();
   let instance: SqliteDatabaseLike | null = null;
-  try {
-    const BetterSqlite3 = req('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
-    instance = new BetterSqlite3(dbPath);
-  } catch {
+  if (process.env.VERCEL === '1') {
+    instance = await createSqlJsInlineAdapter(dbPath);
+  } else {
+    const req = getRuntimeRequire();
     try {
-      instance = createBuiltinNodeSqliteAdapter(dbPath);
+      const BetterSqlite3 = req('better-sqlite3') as new (file: string) => SqliteDatabaseLike;
+      instance = new BetterSqlite3(dbPath);
     } catch {
-      instance = await createSqlJsInlineAdapter(dbPath);
+      try {
+        instance = createBuiltinNodeSqliteAdapter(dbPath);
+      } catch {
+        instance = await createSqlJsInlineAdapter(dbPath);
+      }
     }
   }
 
@@ -296,6 +305,12 @@ async function ensureDbOpen(): Promise<SqliteDatabaseLike> {
       try {
         instance = await openSqliteAtPath(dbPath);
         instance.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
+        const integrity = instance.prepare(`PRAGMA integrity_check(1)`).get() as Record<string, unknown> | undefined;
+        const firstVal = integrity ? Object.values(integrity)[0] : undefined;
+        const integrityVal = firstVal !== undefined ? String(firstVal).toLowerCase() : 'ok';
+        if (integrityVal !== 'ok') {
+          throw new Error(`SQLite integrity check failed: database disk image is malformed (${integrityVal})`);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (msg.includes('malformed') || msg.includes('corrupt') || msg.includes('not a database')) {
@@ -329,12 +344,39 @@ export const db: SqliteDatabaseLike = {
     return getActiveDbSync().pragma(pragmaSql);
   },
   prepare(sql: string) {
-    return getActiveDbSync().prepare(sql);
+    const raw = getActiveDbSync();
+    const stmt = raw.prepare(sql);
+    return {
+      run(...params: unknown[]) {
+        captureDeletesBeforeRun(raw, sql, params);
+        const res = stmt.run(...params);
+        trackSqliteMutation(sql);
+        return res;
+      },
+      get(...params: unknown[]) {
+        return stmt.get(...params);
+      },
+      all(...params: unknown[]) {
+        return stmt.all(...params);
+      },
+    };
   },
   transaction<T extends (...args: never[]) => unknown>(fn: T): T {
     return ((...args: Parameters<T>) => getActiveDbSync().transaction(fn)(...args)) as T;
   },
 };
+
+export async function syncSupabaseRead(force = false): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  const conn = await ensureDbOpen();
+  await hydrateFromSupabase(conn, force);
+}
+
+export async function syncSupabaseWrite(): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  const conn = await ensureDbOpen();
+  await flushSupabaseSync(conn);
+}
 
 // Non-blocking async queue wrapper so DB operations serialize safely and yield to the event loop
 let dbQueue: Promise<unknown> = Promise.resolve();
@@ -345,7 +387,14 @@ export function enqueueDb<T>(task: () => T): Promise<T> {
       new Promise<T>((resolve, reject) => {
         setImmediate(() => {
           try {
-            resolve(task());
+            const result = task();
+            if (isSupabaseConfigured()) {
+              void syncSupabaseWrite()
+                .then(() => resolve(result))
+                .catch(() => resolve(result));
+            } else {
+              resolve(result);
+            }
           } catch (err) {
             reject(err);
           }
@@ -654,6 +703,11 @@ export async function initDatabase(): Promise<void> {
       'Treasury Bitcoin Cold Vault',
       now
     );
+  }
+
+  if (isSupabaseConfigured()) {
+    await hydrateFromSupabase(conn, true);
+    await seedAllTablesToSupabaseIfEmpty(conn);
   }
 }
 

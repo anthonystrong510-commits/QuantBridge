@@ -1,6 +1,7 @@
 import express from 'express';
 import { initDatabase } from './db';
 import { registerApiRoutes } from './routes';
+import { serverlessVaultMiddleware } from './serverlessVault';
 
 let appPromise: Promise<express.Express> | null = null;
 
@@ -21,6 +22,7 @@ export async function getVercelApp(): Promise<express.Express> {
 
       app.use((req, res, next) => {
         res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+        res.setHeader('Access-Control-Expose-Headers', 'X-QB-Vault');
         const origin = req.headers.origin;
         if (origin) {
           try {
@@ -37,7 +39,7 @@ export async function getVercelApp(): Promise<express.Express> {
               res.setHeader('Access-Control-Allow-Credentials', 'true');
               res.setHeader(
                 'Access-Control-Allow-Headers',
-                'Content-Type, Authorization, X-Requested-With, X-Firebase-Token'
+                'Content-Type, Authorization, X-Requested-With, X-Firebase-Token, X-QB-Vault'
               );
               res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
             }
@@ -51,6 +53,8 @@ export async function getVercelApp(): Promise<express.Express> {
         }
         next();
       });
+
+      app.use(serverlessVaultMiddleware);
 
       registerApiRoutes(app, () => undefined);
 

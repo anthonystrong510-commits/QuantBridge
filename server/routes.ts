@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express, { type Express } from 'express';
-import { db, enqueueDb, createNotification, logAudit } from './db';
+import { db, enqueueDb, createNotification, logAudit, syncSupabaseRead } from './db';
 import {
   clearSessionCookie,
   hashPassword,
@@ -19,6 +19,7 @@ import { mt5Engine, type Mt5AccountRow } from './mt5Bridge';
 import { lookupMt5ServersDirectory } from './mt5Servers';
 import { TRADING_STRATEGIES } from './strategies';
 import { runHistoricalBacktest } from './backtester';
+import { archiveJsonToSupabaseStorage } from './supabaseStore';
 
 type WsEmitter = (userId: string, event: string, payload: unknown) => void;
 
@@ -29,8 +30,9 @@ function getAppBaseUrl(): string {
 export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
   // ---------------- AUTH & BOOTSTRAP ----------------
 
-  app.get('/api/auth/bootstrap-status', (_req, res) => {
+  app.get('/api/auth/bootstrap-status', async (_req, res) => {
     try {
+      await syncSupabaseRead();
       const adminCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).get() as { c: number }).c;
       const googleConfigured = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
       res.json({
@@ -45,6 +47,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
 
   app.post('/api/auth/bootstrap-admin', async (req, res) => {
     try {
+      await syncSupabaseRead(true);
       const { name, email, password, passcode } = req.body as {
         name?: string;
         email?: string;
@@ -107,6 +110,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         res.status(400).json({ error: 'Name, email, and password (min 6 characters) are required.' });
         return;
       }
+      await syncSupabaseRead();
       const cleanEmail = email.trim().toLowerCase();
       const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get(cleanEmail);
       if (existing) {
@@ -152,6 +156,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         res.status(400).json({ error: 'Email and password are required.' });
         return;
       }
+      await syncSupabaseRead();
       const cleanEmail = email.trim().toLowerCase();
       const row = db.prepare(`SELECT * FROM users WHERE email = ?`).get(cleanEmail) as
         | { id: string; password_hash: string | null; role: string; is_suspended: number; auth_provider: string }
@@ -965,6 +970,7 @@ export function registerApiRoutes(app: Express, emitToUser: WsEmitter): void {
         stopLossPips: Math.max(10, Number(stopLossPips) || 35),
         takeProfitPips: Math.max(15, Number(takeProfitPips) || 75),
       });
+      await archiveJsonToSupabaseStorage(`backtests/${req.user!.id}/${result.id}.json`, result).catch(() => false);
       res.json({ result });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Backtest failed.' });

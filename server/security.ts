@@ -1,9 +1,16 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { getApp, getApps, initializeApp as initAdminApp } from 'firebase-admin/app';
-import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import firebaseConfig from '../firebase-applet-config.json';
-import { db, createNotification, logAudit } from './db';
+import { db, createNotification, logAudit, syncSupabaseRead, syncSupabaseWrite } from './db';
+
+function resolveFirebaseProjectId(): string {
+  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
+  const cfgId = (firebaseConfig as { projectId?: string })?.projectId;
+  if (cfgId && cfgId !== 'remixed-project-id') {
+    return cfgId;
+  }
+  return 'gen-lang-client-0630044990';
+}
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET ||
@@ -15,7 +22,7 @@ const SESSION_SECRET =
             process.env.CREDENTIAL_ENCRYPTION_KEY,
             process.env.GEMINI_API_KEY,
             process.env.VERCEL_PROJECT_ID,
-            process.env.VERCEL_URL,
+            resolveFirebaseProjectId(),
             'quantbridge-mt5',
           ]
             .filter(Boolean)
@@ -24,20 +31,102 @@ const SESSION_SECRET =
         .digest('hex')
     : crypto.randomBytes(32).toString('hex'));
 
-const CREDENTIAL_KEY = crypto
+export const CREDENTIAL_KEY = crypto
   .createHash('sha256')
   .update(process.env.CREDENTIAL_ENCRYPTION_KEY || SESSION_SECRET)
   .digest();
 
 export const SESSION_COOKIE_NAME = 'qb_session';
 
-function resolveFirebaseProjectId(): string {
-  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  const cfgId = (firebaseConfig as { projectId?: string })?.projectId;
-  if (cfgId && cfgId !== 'remixed-project-id') {
-    return cfgId;
+interface CachedFirebaseCerts {
+  certs: Record<string, string>;
+  expiresAt: number;
+}
+
+let cachedCerts: CachedFirebaseCerts | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+    return cachedCerts.certs;
   }
-  return 'gen-lang-client-0630044990';
+  const res = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+    { signal: AbortSignal.timeout(4000) }
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Firebase public keys (${res.status}).`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600_000;
+  const certs = (await res.json()) as Record<string, string>;
+  cachedCerts = { certs, expiresAt: Date.now() + Math.max(60_000, maxAgeMs) };
+  return certs;
+}
+
+interface DecodedFirebaseJwt {
+  sub: string;
+  aud: string;
+  iss: string;
+  exp: number;
+  iat: number;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+  picture?: string;
+  firebase?: { sign_in_provider?: string };
+}
+
+async function verifyFirebaseJwtPure(idToken: string, projectId: string): Promise<DecodedFirebaseJwt> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported Firebase token signature algorithm.');
+  }
+
+  const certs = await getFirebasePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    cachedCerts = null;
+    const freshCerts = await getFirebasePublicCerts();
+    if (!freshCerts[header.kid]) {
+      throw new Error('Unknown Firebase signing key ID.');
+    }
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    if (!verifier.verify(freshCerts[header.kid], Buffer.from(sigB64, 'base64url'))) {
+      throw new Error('Invalid Firebase ID token signature.');
+    }
+  } else {
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    if (!verifier.verify(certPem, Buffer.from(sigB64, 'base64url'))) {
+      throw new Error('Invalid Firebase ID token signature.');
+    }
+  }
+
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as DecodedFirebaseJwt;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== projectId) {
+    throw new Error('Firebase token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error('Firebase token issuer mismatch.');
+  }
+  if (!payload.sub || typeof payload.sub !== 'string') {
+    throw new Error('Firebase token missing subject.');
+  }
+  if (!payload.exp || payload.exp <= nowSec) {
+    throw new Error('Firebase ID token has expired.');
+  }
+  return payload;
 }
 
 export async function verifyFirebaseIdTokenAndResolveUser(
@@ -48,8 +137,7 @@ export async function verifyFirebaseIdTokenAndResolveUser(
   if (!projectId) {
     throw new Error('Firebase project configuration not found on server.');
   }
-  const adminApp = getApps().length ? getApp() : initAdminApp({ projectId });
-  const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
+  const decoded = await verifyFirebaseJwtPure(idToken, projectId);
   if (!decoded.email) {
     throw new Error('Firebase account must provide an email address.');
   }
@@ -57,6 +145,7 @@ export async function verifyFirebaseIdTokenAndResolveUser(
     throw new Error('Verified email required.');
   }
 
+  await syncSupabaseRead();
   const cleanEmail = decoded.email.toLowerCase();
   let existing = db.prepare(`SELECT id, role, is_suspended FROM users WHERE email = ?`).get(cleanEmail) as
     | { id: string; role: string; is_suspended: number }
@@ -82,6 +171,7 @@ export async function verifyFirebaseIdTokenAndResolveUser(
       `Authenticated via Firebase (${cleanEmail}).`
     );
     logAudit(id, 'FIREBASE_AUTH_REGISTER', 'user', id, `Authenticated via Firebase (${cleanEmail})`);
+    await syncSupabaseWrite();
     existing = { id, role, is_suspended: 0 };
   } else if (existing.is_suspended) {
     throw new Error('This account is currently suspended.');
@@ -289,11 +379,19 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
       }
     }
 
+    if (process.env.VERCEL === '1') {
+      await syncSupabaseRead();
+    }
+
     const token = extractTokenFromRequest(req);
     if (token) {
       const decoded = verifySessionToken(token);
       if (decoded) {
         let user = loadUserById(decoded.uid);
+        if (!user) {
+          await syncSupabaseRead(true);
+          user = loadUserById(decoded.uid);
+        }
         if (!user && process.env.VERCEL === '1' && decoded.email) {
           const cleanEmail = decoded.email.toLowerCase();
           const role = decoded.role === 'admin' ? 'admin' : 'trader';
@@ -308,6 +406,7 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
             `INSERT OR IGNORE INTO users (id, email, name, role, auth_provider, subscription_status, auto_renew, created_at)
              VALUES (?, ?, ?, ?, 'password', ?, 1, ?)`
           ).run(decoded.uid, cleanEmail, displayName, role, subStatus, new Date().toISOString());
+          await syncSupabaseWrite();
           user = loadUserById(decoded.uid);
         }
         if (user) {

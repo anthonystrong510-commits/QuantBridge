@@ -31,7 +31,6 @@ import {
   consumeFirebaseRedirectResult,
   firebaseSignOut,
   syncFirebaseUserDocs,
-  syncMt5AccountToFirestore,
   waitForInitialFirebaseUser,
 } from './firebase';
 import { AuthScreen } from './components/AuthScreen';
@@ -223,7 +222,8 @@ export default function App() {
       }, 6000);
     };
 
-    if (!token) {
+    const isVercelHost = typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
+    if (!token || isVercelHost) {
       startFallbackPolling();
       return () => {
         cancelled = true;
@@ -1735,8 +1735,7 @@ export default function App() {
       <ConnectMt5Modal
         open={connectMt5Open}
         onClose={() => setConnectMt5Open(false)}
-        onConnected={(acc) => {
-          void syncMt5AccountToFirestore(acc);
+        onConnected={() => {
           void fetchAllWorkspaceData();
         }}
       />

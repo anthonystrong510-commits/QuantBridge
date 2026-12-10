@@ -237,11 +237,15 @@ class Mt5ExecutionEngine {
       const now = Date.now();
       if (now - this.lastPriceEval < 1000) return;
       this.lastPriceEval = now;
-      void this.reconcileOpenTrades(ticks);
+      void this.reconcileOpenTrades(ticks).catch((err) => {
+        console.error('[Mt5Engine] reconcileOpenTrades error:', err instanceof Error ? err.message : err);
+      });
     });
 
     this.botTimer = setInterval(() => {
-      void this.evaluateActiveBots();
+      void this.evaluateActiveBots().catch((err) => {
+        console.error('[Mt5Engine] evaluateActiveBots error:', err instanceof Error ? err.message : err);
+      });
     }, 4000);
   }
 
@@ -1517,9 +1521,15 @@ class Mt5ExecutionEngine {
          JOIN mt5_accounts a ON a.id = b.mt5_account_id
          WHERE b.is_enabled = 1 AND a.connection_status = 'connected' AND (u.role = 'admin' OR u.subscription_status = 'active')`;
 
-    const bots = (accountIdFilter ? db.prepare(sql).all(accountIdFilter) : db.prepare(sql).all()) as Array<{
-      id: string;
-    }>;
+    let bots: Array<{ id: string }> = [];
+    try {
+      bots = (accountIdFilter ? db.prepare(sql).all(accountIdFilter) : db.prepare(sql).all()) as Array<{
+        id: string;
+      }>;
+    } catch (err) {
+      console.error('[Mt5Engine] evaluateActiveBots query error:', err instanceof Error ? err.message : err);
+      return 0;
+    }
 
     if (bots.length === 0) return 0;
 

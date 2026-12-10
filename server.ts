@@ -35,7 +35,7 @@ async function startServer() {
           res.setHeader('Access-Control-Allow-Credentials', 'true');
           res.setHeader(
             'Access-Control-Allow-Headers',
-            'Content-Type, Authorization, X-Requested-With, X-Firebase-Token'
+            'Content-Type, Authorization, X-Requested-With, X-Firebase-Token, X-QB-Vault'
           );
           res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
         }
@@ -148,7 +148,12 @@ async function startServer() {
     });
   }
 
-  const PORT = Number(process.env.PORT) || 3000;
+  const rawPort = process.env.PORT;
+  const nginxPort = process.env.NGINX_PORT;
+  const PORT =
+    rawPort && rawPort !== nginxPort
+      ? Number(rawPort) || 3000
+      : Number(process.env.DEFAULT_APP_PORT) || 3000;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`QuantBridge MT5 server listening on http://0.0.0.0:${PORT}`);
   });

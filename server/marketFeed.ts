@@ -1,4 +1,4 @@
-import WebSocket from 'ws';
+import type WebSocketType from 'ws';
 import type { Candle } from './strategies';
 
 export interface MarketSymbolTick {
@@ -54,7 +54,7 @@ class MarketFeedService {
   private ticks = new Map<string, MarketSymbolTick>();
   private candles = new Map<string, Candle[]>();
   private listeners = new Set<TickListener>();
-  private binanceWs: WebSocket | null = null;
+  private binanceWs: WebSocketType | null = null;
   private fxInterval: NodeJS.Timeout | null = null;
   private pulseInterval: NodeJS.Timeout | null = null;
 
@@ -170,14 +170,17 @@ class MarketFeedService {
   }
 
   private connectBinanceStream(): void {
+    if (process.env.VERCEL === '1') return;
     const streams = SYMBOL_CATALOG.filter((s) => s.binanceStream)
       .map((s) => `${s.binanceStream}@ticker`)
       .join('/');
     const url = `wss://stream.binance.com:9443/stream?streams=${streams}`;
 
-    try {
-      const ws = new WebSocket(url);
-      this.binanceWs = ws;
+    void import('ws')
+      .then(({ default: WebSocketCtor }) => {
+        try {
+          const ws = new WebSocketCtor(url);
+          this.binanceWs = ws;
 
       ws.on('message', (raw) => {
         try {
@@ -218,12 +221,16 @@ class MarketFeedService {
         // Silent fallback to REST/spot polling
       });
 
-      ws.on('close', () => {
-        setTimeout(() => this.connectBinanceStream(), 10_000);
+          ws.on('close', () => {
+            setTimeout(() => this.connectBinanceStream(), 10_000);
+          });
+        } catch {
+          // Fallback handled by REST poll
+        }
+      })
+      .catch(() => {
+        // Fallback handled by REST poll
       });
-    } catch {
-      // Fallback handled by REST poll
-    }
   }
 
   private async fetchRealSpotBaselines(): Promise<void> {
